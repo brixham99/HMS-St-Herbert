@@ -27,7 +27,8 @@ SCORE_FILE = os.path.join(SAVE_DIR, "scores.json")
 
 W, H = 1280, 800
 TILE_W, TILE_H = 112, 56
-WALL_H = 132
+WALL_H = 190          # tall bulkheads (~+44% over the original 132)
+DOOR_H = 126         # doorway opening height, scaled up with the bulkheads
 SLAB = 16
 TOP_H = 70
 BOTTOM_H = 40
@@ -120,8 +121,8 @@ class View:
         span_x = (w + h) * TILE_W / 2
         self.ox = W / 2 + (h - w) * TILE_W / 4
         floor_h = (w + h) * TILE_H / 2
-        avail_top = TOP_H + 10
-        avail_bot = H - BOTTOM_H - SLAB - 8
+        avail_top = TOP_H + 4
+        avail_bot = H - BOTTOM_H - SLAB - 3
         total = floor_h + WALL_H
         self.oy = avail_top + WALL_H + max(0, (avail_bot - avail_top - total) / 2)
         self.span_x = span_x
@@ -889,37 +890,44 @@ class Game:
             a = v.p(x0, y0)
             b = v.p(x1, y1)
             pygame.draw.polygon(surf, shade(st["f2"], k), [a, b, (b[0], b[1] + SLAB), (a[0], a[1] + SLAB)])
-        # floor tiles
+        # floor tiles: spaceship deck plating
+        kind = st["kind"]
         for x in range(w):
             for y in range(h):
                 pts = [v.p(x, y), v.p(x + 1, y), v.p(x + 1, y + 1), v.p(x, y + 1)]
                 base = st["f1"] if (x + y) % 2 == 0 else st["f2"]
                 pygame.draw.polygon(surf, base, pts)
-                pygame.draw.polygon(surf, shade(base, 0.78), pts, 1)
-                if st["kind"] in ("corridor", "engineer", "cargo") and x % 2 == 0 and y % 2 == 0:
-                    c = v.p(x + 0.5, y + 0.5)
-                    pygame.draw.circle(surf, shade(base, 1.35), (int(c[0] - 24), int(c[1])), 2)
-                    pygame.draw.circle(surf, shade(base, 1.35), (int(c[0] + 24), int(c[1])), 2)
-                if st["kind"] == "tube":
-                    # isometric metallic floor grating: recessed dark slots with a lit lip
-                    dark = shade(base, 0.45)
-                    lip = shade(base, 1.45)
-                    for f in (0.25, 0.5, 0.75):
-                        a = v.p(x + f, y + 0.06)
-                        b = v.p(x + f, y + 0.94)
+                # deck plate seam with a faint lit lip
+                pygame.draw.polygon(surf, shade(base, 0.70), pts, 1)
+                inner = [v.p(x + 0.06, y + 0.06), v.p(x + 0.94, y + 0.06),
+                         v.p(x + 0.94, y + 0.94), v.p(x + 0.06, y + 0.94)]
+                pygame.draw.polygon(surf, shade(base, 1.10), inner, 1)
+                # corner rivets
+                for cx, cy in ((0.12, 0.12), (0.88, 0.12), (0.12, 0.88), (0.88, 0.88)):
+                    c = v.p(x + cx, y + cy)
+                    pygame.draw.circle(surf, shade(base, 1.45), (int(c[0]), int(c[1])), 1)
+                grated = kind in ("tube", "engineer", "reactor", "cargo", "nacelle", "drive", "airlock") \
+                    or (kind in ("corridor",) and (x + y) % 3 == 0)
+                if grated:
+                    # treadplate / grating: short recessed slots in two isometric directions
+                    dark = shade(base, 0.55)
+                    lip = shade(base, 1.32)
+                    for f in (0.3, 0.5, 0.7):
+                        a = v.p(x + f, y + 0.2)
+                        b = v.p(x + f, y + 0.8)
                         pygame.draw.line(surf, dark, a, b, 2)
-                        pygame.draw.line(surf, lip, (a[0] + 1, a[1]), (b[0] + 1, b[1]), 1)
-                        a = v.p(x + 0.06, y + f)
-                        b = v.p(x + 0.94, y + f)
+                        pygame.draw.line(surf, lip, (a[0] + 1, a[1] + 1), (b[0] + 1, b[1] + 1), 1)
+                        a = v.p(x + 0.2, y + f)
+                        b = v.p(x + 0.8, y + f)
                         pygame.draw.line(surf, dark, a, b, 2)
-                        pygame.draw.line(surf, lip, (a[0], a[1] + 1), (b[0], b[1] + 1), 1)
-                    # frame edge and corner bolts
-                    pts = [v.p(x + 0.04, y + 0.04), v.p(x + 0.96, y + 0.04),
-                           v.p(x + 0.96, y + 0.96), v.p(x + 0.04, y + 0.96)]
-                    pygame.draw.polygon(surf, shade(base, 1.25), pts, 1)
-                    for cx, cy in ((0.12, 0.12), (0.88, 0.12), (0.12, 0.88), (0.88, 0.88)):
-                        c = v.p(x + cx, y + cy)
-                        pygame.draw.circle(surf, shade(base, 1.6), (int(c[0]), int(c[1])), 1)
+                        pygame.draw.line(surf, lip, (a[0] + 1, a[1] + 1), (b[0] + 1, b[1] + 1), 1)
+                elif kind in ("cryo", "computer", "bridge", "lab", "medbay"):
+                    # smooth deck plates with a subtle brushed panel inset
+                    inset = [v.p(x + 0.22, y + 0.22), v.p(x + 0.78, y + 0.22),
+                             v.p(x + 0.78, y + 0.78), v.p(x + 0.22, y + 0.78)]
+                    pygame.draw.polygon(surf, shade(base, 0.90), inset, 1)
+        # recessed under-floor conduit trenches with glowing cables
+        self.draw_floor_trenches(surf, v, room, st)
         if st["kind"] == "cryo":
             frost = pygame.Surface((W, H), pygame.SRCALPHA)
             for i in range(40):
@@ -936,6 +944,50 @@ class Game:
         self.draw_wall(surf, v, room, "W", st)
         self.room_cache[key] = (surf, v)
         return surf, v
+
+    def draw_floor_trenches(self, surf, v, room, st):
+        """Dark recessed conduit channels set into the deck, carrying glowing cables."""
+        kind = st["kind"]
+        w, h = room.w, room.h
+        if kind in ("cryo", "computer", "lab"):
+            cols = [(70, 200, 255), (120, 240, 255)]
+        elif kind in ("engineer", "reactor", "nacelle", "drive", "tube"):
+            cols = [(255, 150, 50), (255, 200, 90)]
+        elif kind == "medbay":
+            cols = [(90, 230, 190), (140, 255, 220)]
+        else:
+            cols = [(150, 170, 200), (190, 205, 230)]
+        glow_k = 0.55 if kind in ("corridor", "cargo", "quarters", "airlock", "bridge") else 0.9
+
+        def trench(axis, fixed, a0, a1, width=0.26):
+            hw = width / 2
+            if axis == "x":   # runs along x at y = fixed
+                quad = lambda o0, o1: [v.p(a0, fixed + o0), v.p(a1, fixed + o0), v.p(a1, fixed + o1), v.p(a0, fixed + o1)]
+                line = lambda off: (v.p(a0, fixed + off), v.p(a1, fixed + off))
+            else:
+                quad = lambda o0, o1: [v.p(fixed + o0, a0), v.p(fixed + o0, a1), v.p(fixed + o1, a1), v.p(fixed + o1, a0)]
+                line = lambda off: (v.p(fixed + off, a0), v.p(fixed + off, a1))
+            pygame.draw.polygon(surf, (16, 20, 30), quad(-hw, hw))
+            pygame.draw.polygon(surf, (60, 70, 88), quad(-hw, hw), 1)
+            glow = pygame.Surface((W, H), pygame.SRCALPHA)
+            for off, col in ((-0.05, cols[0]), (0.05, cols[1])):
+                a, b = line(off)
+                pygame.draw.line(glow, (*col, int(70 * glow_k)), a, b, 6)
+                pygame.draw.line(surf, tuple(int(c * (0.55 + 0.45 * glow_k)) for c in col), a, b, 2)
+            surf.blit(glow, (0, 0))
+            # cross braces over the trench
+            n = int(a1 - a0)
+            for i in range(n + 1):
+                t = a0 + i
+                if axis == "x":
+                    a, b = v.p(t, fixed - hw), v.p(t, fixed + hw)
+                else:
+                    a, b = v.p(fixed - hw, t), v.p(fixed + hw, t)
+                pygame.draw.line(surf, (90, 100, 120), a, b, 2)
+
+        # two channels crossing the deck, kept off the door lanes where possible
+        trench("x", 0.55, 0.3, w - 0.3)
+        trench("y", w - 0.55, 0.3, h - 0.3)
 
     def draw_door_floor(self, surf, v, room, side, st):
         a, b = room.door_span(side)
@@ -957,6 +1009,34 @@ class Game:
             c = v.p(room.w - 0.18, (a + b) / 2)
             pygame.draw.polygon(surf, (240, 240, 240), [(c[0] - 4, c[1] - 8), (c[0] - 4, c[1] + 8), (c[0] + 4, c[1])])
 
+    def wall_blocked_spans(self, room, side, st):
+        """Ranges along the wall (in tiles) where ducting, ribs and cables must not run:
+        doorway openings (plus their frames) and Bridge / lab viewports."""
+        length = room.w if side == "N" else room.h
+        spans = []
+        if side in room.doors:
+            a, b = room.door_span(side)
+            spans.append((a - 0.35, b + 0.35))
+        if st["kind"] in ("bridge", "lab") and side == "N":
+            for t in range(length):
+                if room.doors.get("N") and room.door_span("N")[0] - 1 <= t < room.door_span("N")[1] + 1:
+                    continue
+                spans.append((t + 0.08, t + 0.92))
+        return spans
+
+    @staticmethod
+    def _free_runs(length, spans, margin=0.0):
+        cuts = sorted((max(0.0, a - margin), min(length, b + margin)) for a, b in spans)
+        runs = []
+        cur = 0.0
+        for a, b in cuts:
+            if a > cur:
+                runs.append((cur, a))
+            cur = max(cur, b)
+        if cur < length:
+            runs.append((cur, length))
+        return [(a, b) for a, b in runs if b - a > 0.15]
+
     def draw_wall(self, surf, v, room, side, st):
         length = room.w if side == "N" else room.h
         if side == "N":
@@ -965,98 +1045,215 @@ class Game:
         else:
             base = lambda t, z=0: v.p(0, t, z)
             k = 0.72
+        kind = st["kind"]
         wc = shade(st["wall"], k)
         p0 = base(0)
         p1 = base(length)
-        poly = [ (p0[0], p0[1] - WALL_H), (p1[0], p1[1] - WALL_H), p1, p0 ]
+        poly = [(p0[0], p0[1] - WALL_H), (p1[0], p1[1] - WALL_H), p1, p0]
         pygame.draw.polygon(surf, wc, poly)
-        # panel lines
+        # bulkhead panel lines
         for t in range(1, length):
-            a = base(t, WALL_H)
-            b = base(t)
-            pygame.draw.line(surf, shade(wc, 0.8), a, b, 1)
-        # horizontal trim bands
-        for z, kk in ((WALL_H - 14, 1.25), (26, 1.15)):
-            a = base(0, z)
-            b = base(length, z)
-            pygame.draw.line(surf, shade(st["trim"], k * kk), a, b, 3)
-        # pipes for tubes / engineering
-        if st["kind"] in ("tube", "nacelle", "engineer", "reactor", "drive"):
-            for z, col in ((WALL_H - 40, (200, 120, 60)), (WALL_H - 52, (90, 160, 210))):
-                a = base(0, z)
-                b = base(length, z)
-                pygame.draw.line(surf, shade(col, k), a, b, 6)
-                pygame.draw.line(surf, shade(col, k * 1.3), (a[0], a[1] - 2), (b[0], b[1] - 2), 1)
-        # Jefferies tubes / conduits: vertical bulkhead ribs, pipe clamps and glowing junction nodes
-        if st["kind"] == "tube":
-            rib = shade(wc, 1.35)
-            rib_dark = shade(wc, 0.5)
-            glow = pygame.Surface(surf.get_size(), pygame.SRCALPHA)
-            for i in range(length * 2 + 1):
-                t = i * 0.5
-                if t <= 0.05 or t >= length - 0.05:
-                    continue
-                if side in room.doors:
-                    da, db = room.door_span(side)
-                    if da - 0.2 <= t <= db + 0.2:
-                        continue
-                a = base(t, WALL_H - 4)
-                b = base(t, 3)
+            pygame.draw.line(surf, shade(wc, 0.78), base(t, WALL_H), base(t), 1)
+            pygame.draw.line(surf, shade(wc, 1.08), (base(t, WALL_H)[0] + 1, base(t, WALL_H)[1]), (base(t)[0] + 1, base(t)[1]), 1)
+        # lower kick plate and mid rail
+        for z, kk, th in ((0, 0.62, 14), (30, 1.18, 2)):
+            band = [base(0, z + th), base(length, z + th), base(length, z), base(0, z)]
+            if th > 4:
+                pygame.draw.polygon(surf, shade(wc, kk), band)
+            else:
+                pygame.draw.line(surf, shade(st["trim"], k * kk), base(0, z), base(length, z), th)
+        pygame.draw.line(surf, shade(wc, 1.25), base(0, 14), base(length, 14), 1)
+
+        spans = self.wall_blocked_spans(room, side, st)
+        runs = self._free_runs(length, spans)
+
+        def in_span(t, pad=0.0):
+            return any(a - pad <= t <= b + pad for a, b in spans)
+
+        # ---- vertical bulkhead ribs with pipe clamps
+        rib = shade(wc, 1.32)
+        rib_dark = shade(wc, 0.5)
+        t = 0.5
+        while t < length - 0.2:
+            if not in_span(t, 0.05) and t > 0.2:
+                a = base(t, WALL_H - 3)
+                b = base(t, 14)
                 pygame.draw.line(surf, rib_dark, (a[0] + 2, a[1]), (b[0] + 2, b[1]), 2)
                 pygame.draw.line(surf, rib, a, b, 3)
-                pygame.draw.line(surf, shade(wc, 1.7), (a[0] - 1, a[1]), (b[0] - 1, b[1]), 1)
-                # clamps where the rib crosses the two pipe runs
-                for z, pcol in ((WALL_H - 40, (255, 170, 90)), (WALL_H - 52, (130, 200, 255))):
+                pygame.draw.line(surf, shade(wc, 1.65), (a[0] - 1, a[1]), (b[0] - 1, b[1]), 1)
+            t += 1.0
+
+        # ---- upper-wall rectangular air duct with ventilation grilles
+        duct_top, duct_bot = WALL_H - 8, WALL_H - 34
+        duct_col = shade(mix_col(wc, (170, 180, 195), 0.35), 1.0)
+        for a0, b0 in runs:
+            quad = [base(a0, duct_top), base(b0, duct_top), base(b0, duct_bot), base(a0, duct_bot)]
+            pygame.draw.polygon(surf, shade(duct_col, 0.92), quad)
+            pygame.draw.polygon(surf, shade(duct_col, 0.55), quad, 1)
+            pygame.draw.line(surf, shade(duct_col, 1.35), base(a0, duct_top - 2), base(b0, duct_top - 2), 2)
+            pygame.draw.line(surf, shade(duct_col, 0.6), base(a0, duct_bot + 1), base(b0, duct_bot + 1), 2)
+            # duct segment joints and grille slots
+            tt = math.ceil(a0 * 2) / 2
+            while tt < b0 - 0.1:
+                if tt > a0 + 0.1 and abs(tt - round(tt)) < 0.01:
+                    pygame.draw.line(surf, shade(duct_col, 0.6), base(tt, duct_top), base(tt, duct_bot), 2)
+                tt += 0.5
+            g = a0 + 0.25
+            while g < b0 - 0.45:
+                for j in range(4):
+                    z = duct_top - 7 - j * 4
+                    pygame.draw.line(surf, shade(duct_col, 0.42), base(g, z), base(g + 0.32, z), 2)
+                g += 1.0
+
+        # ---- bundled cabling / conduit pipes running along the wall under the duct
+        if kind in ("cryo",):
+            pipes = [(WALL_H - 48, (170, 225, 245)), (WALL_H - 58, (120, 190, 230)), (WALL_H - 68, (210, 240, 255))]
+        elif kind in ("engineer", "reactor", "nacelle", "drive", "tube"):
+            pipes = [(WALL_H - 48, (230, 140, 50)), (WALL_H - 58, (190, 110, 60)), (WALL_H - 68, (90, 160, 210))]
+        elif kind in ("computer",):
+            pipes = [(WALL_H - 48, (60, 200, 150)), (WALL_H - 58, (70, 150, 230)), (WALL_H - 68, (200, 210, 80))]
+        else:
+            pipes = [(WALL_H - 48, (120, 135, 160)), (WALL_H - 58, (90, 110, 140)), (WALL_H - 68, (170, 150, 90))]
+        for a0, b0 in runs:
+            for z, col in pipes:
+                pygame.draw.line(surf, shade(col, k * 0.55), (base(a0, z)[0], base(a0, z)[1] + 2), (base(b0, z)[0], base(b0, z)[1] + 2), 5)
+                pygame.draw.line(surf, shade(col, k), base(a0, z), base(b0, z), 4)
+                pygame.draw.line(surf, shade(col, min(1.6, k * 1.45)), (base(a0, z)[0], base(a0, z)[1] - 1), (base(b0, z)[0], base(b0, z)[1] - 1), 1)
+        # clamps + small status panels on the ribs
+        t = 0.5
+        idx = 0
+        glow = pygame.Surface(surf.get_size(), pygame.SRCALPHA)
+        while t < length - 0.2:
+            if not in_span(t, 0.05) and t > 0.2:
+                for z, col in pipes:
                     c = base(t, z)
-                    pygame.draw.rect(surf, shade(wc, 0.55), (c[0] - 4, c[1] - 6, 8, 12), border_radius=2)
-                    pygame.draw.rect(surf, shade(pcol, k), (c[0] - 3, c[1] - 5, 6, 10), 1, border_radius=2)
-                if i % 2 == 0:
-                    # glowing junction node low on every other rib
-                    c = base(t, 16)
-                    ncol = st["accent"] if (i // 2) % 2 == 0 else (110, 220, 255)
-                    pygame.draw.circle(glow, (*ncol, 55), (int(c[0]), int(c[1])), 11)
-                    pygame.draw.circle(glow, (*ncol, 80), (int(c[0]), int(c[1])), 7)
-                    pygame.draw.circle(surf, shade(wc, 0.45), (int(c[0]), int(c[1])), 5)
-                    pygame.draw.circle(surf, ncol, (int(c[0]), int(c[1])), 3)
-                    pygame.draw.circle(surf, (255, 255, 255), (int(c[0] - 1), int(c[1] - 1)), 1)
-            surf.blit(glow, (0, 0))
+                    pygame.draw.rect(surf, shade(wc, 0.5), (c[0] - 3, c[1] - 8, 7, 16), border_radius=2)
+                    pygame.draw.rect(surf, shade(wc, 1.3), (c[0] - 3, c[1] - 8, 7, 16), 1, border_radius=2)
+                if idx % 2 == 0:
+                    # small glowing junction / status panel low on the bulkhead
+                    c = base(t, 52)
+                    pw, ph = 12, 16
+                    pygame.draw.rect(surf, shade(wc, 0.55), (c[0] - pw / 2, c[1] - ph / 2, pw, ph), border_radius=2)
+                    pygame.draw.rect(surf, shade(wc, 1.35), (c[0] - pw / 2, c[1] - ph / 2, pw, ph), 1, border_radius=2)
+                    ncol = st["accent"] if idx % 4 == 0 else (110, 220, 255)
+                    for j, lc in enumerate((ncol, (255, 190, 70), ncol)):
+                        pygame.draw.circle(surf, lc, (int(c[0]), int(c[1] - 4 + j * 4)), 1)
+                    pygame.draw.circle(glow, (*ncol, 45), (int(c[0]), int(c[1])), 12)
+                idx += 1
+            t += 1.0
+        surf.blit(glow, (0, 0))
+
+        # ---- theme-specific details on the lower wall
+        if kind == "cryo":
+            # frost-rimmed coolant manifold along the kick plate
+            for a0, b0 in runs:
+                z = 22
+                pygame.draw.line(surf, (150, 200, 225), base(a0, z), base(b0, z), 6)
+                pygame.draw.line(surf, (235, 250, 255), (base(a0, z)[0], base(a0, z)[1] - 2), (base(b0, z)[0], base(b0, z)[1] - 2), 2)
+                tt = a0 + 0.3
+                while tt < b0:
+                    c = base(tt, z)
+                    pygame.draw.circle(surf, (240, 252, 255), (int(c[0]), int(c[1] + 3)), 2)
+                    tt += 0.35
+        elif kind == "computer":
+            # tall server-rack strips with blinking status LEDs
+            t = 1.0
+            while t < length - 0.6:
+                if not in_span(t, 0.45):
+                    quad = [base(t - 0.32, 104), base(t + 0.32, 104), base(t + 0.32, 34), base(t - 0.32, 34)]
+                    pygame.draw.polygon(surf, shade(wc, 0.55), quad)
+                    pygame.draw.polygon(surf, shade(wc, 1.3), quad, 1)
+                    for j in range(8):
+                        z = 40 + j * 8
+                        lc = [(80, 255, 150), (90, 220, 255), (255, 200, 70)][(j + int(t)) % 3]
+                        pygame.draw.line(surf, lc, base(t - 0.2, z), base(t + 0.2, z), 2)
+                t += 1.0
+        elif kind in ("engineer", "reactor", "nacelle", "drive"):
+            # yellow / black hazard striping along the lower bulkhead
+            for a0, b0 in runs:
+                tt = a0
+                i = 0
+                while tt < b0 - 0.01:
+                    t2 = min(b0, tt + 0.25)
+                    col = (235, 195, 50) if i % 2 == 0 else (30, 30, 34)
+                    quad = [base(tt, 30), base(t2, 30), base(t2, 16), base(tt, 16)]
+                    pygame.draw.polygon(surf, col, quad)
+                    tt = t2
+                    i += 1
+        elif kind in ("bridge", "lab") and side == "N":
+            pass
+
         # top edge
         pygame.draw.line(surf, shade(wc, 1.4), (p0[0], p0[1] - WALL_H), (p1[0], p1[1] - WALL_H), 3)
-        # windows on bridge / lab
-        if st["kind"] in ("bridge", "lab") and side == "N":
+
+        # windows on bridge / lab north wall, with an overhead instrument brow
+        if kind in ("bridge", "lab") and side == "N":
             for t in range(length):
-                if room.doors.get("N") and room.door_span("N")[0] <= t < room.door_span("N")[1]:
+                if room.doors.get("N") and room.door_span("N")[0] - 1 <= t < room.door_span("N")[1] + 1:
                     continue
-                a = base(t + 0.15, WALL_H - 30)
-                b = base(t + 0.85, WALL_H - 30)
-                c = base(t + 0.85, WALL_H - 80)
-                d = base(t + 0.15, WALL_H - 80)
-                pygame.draw.polygon(surf, (10, 12, 30), [a, b, c, d])
+                a = base(t + 0.15, WALL_H - 44)
+                b = base(t + 0.85, WALL_H - 44)
+                c = base(t + 0.85, WALL_H - 104)
+                d = base(t + 0.15, WALL_H - 104)
+                pygame.draw.polygon(surf, (8, 10, 28), [a, b, c, d])
                 pygame.draw.polygon(surf, (120, 150, 190), [a, b, c, d], 2)
-                for i in range(3):
-                    sx = a[0] + (b[0] - a[0]) * (0.2 + 0.3 * i)
-                    sy = a[1] + (b[1] - a[1]) * (0.2 + 0.3 * i) - 18 - 8 * ((t + i) % 3)
+                for i in range(4):
+                    sx = a[0] + (b[0] - a[0]) * (0.15 + 0.22 * i)
+                    sy = a[1] + (b[1] - a[1]) * (0.15 + 0.22 * i) - 16 - 9 * ((t + i) % 3)
                     pygame.draw.circle(surf, (230, 235, 255), (int(sx), int(sy)), 1)
+                # instrument brow above the viewport
+                e = base(t + 0.2, WALL_H - 8)
+                f = base(t + 0.8, WALL_H - 8)
+                g = base(t + 0.8, WALL_H - 36)
+                hh = base(t + 0.2, WALL_H - 36)
+                pygame.draw.polygon(surf, shade(wc, 0.6), [e, f, g, hh])
+                pygame.draw.polygon(surf, shade(wc, 1.3), [e, f, g, hh], 1)
+                for i in range(3):
+                    q = base(t + 0.32 + i * 0.18, WALL_H - 22)
+                    pygame.draw.circle(surf, [(90, 230, 255), (255, 200, 80), (120, 255, 160)][(t + i) % 3], (int(q[0]), int(q[1])), 2)
+
         # door
         if side in room.doors:
             a, b = room.door_span(side)
             opened = self.door_open(room, side)
-            dh = 92
+            dh = DOOR_H
             pts = [base(a, dh), base(b, dh), base(b), base(a)]
             if opened:
                 pygame.draw.polygon(surf, (6, 8, 16), pts)
                 inner = [base(a + 0.15, dh - 8), base(b - 0.15, dh - 8), base(b - 0.15), base(a + 0.15)]
                 pygame.draw.polygon(surf, (14, 22, 38), inner)
+                # lit threshold strip inside the doorway
+                pygame.draw.line(surf, shade(st["accent"], 0.7), base(a + 0.15, 3), base(b - 0.15, 3), 2)
                 frame = st["accent"]
             else:
                 pygame.draw.polygon(surf, (120, 40, 40), pts)
-                for i in range(4):
-                    z = 12 + i * 20
+                for i in range(6):
+                    z = 10 + i * 19
                     pygame.draw.line(surf, (230, 190, 60), base(a, z), base(b, z + 10), 4)
                 frame = (240, 80, 60)
-            pygame.draw.polygon(surf, frame, pts, 4)
-            top = base((a + b) / 2, dh + 10)
-            pygame.draw.circle(surf, (80, 255, 120) if opened else (255, 60, 50), (int(top[0]), int(top[1])), 4)
+            # heavy bulkhead frame
+            pygame.draw.polygon(surf, shade(frame, 0.55), pts, 8)
+            pygame.draw.polygon(surf, frame, pts, 3)
+            # door header: bulkhead lintel with warning chevrons and status LEDs
+            hz0, hz1 = dh + 6, min(WALL_H - 4, dh + 34)
+            head = [base(a - 0.25, hz1), base(b + 0.25, hz1), base(b + 0.25, hz0), base(a - 0.25, hz0)]
+            pygame.draw.polygon(surf, shade(wc, 0.62), head)
+            pygame.draw.polygon(surf, shade(frame, 0.9), head, 2)
+            tt = a - 0.2
+            i = 0
+            while tt < b + 0.2:
+                t2 = min(b + 0.25, tt + 0.22)
+                col = (240, 200, 60) if i % 2 == 0 else (35, 35, 40)
+                pygame.draw.polygon(surf, col, [base(tt, hz0 + 9), base(t2, hz0 + 9), base(t2, hz0 + 2), base(tt, hz0 + 2)])
+                tt = t2
+                i += 1
+            led = (80, 255, 120) if opened else (255, 60, 50)
+            for lt in (a - 0.05, b + 0.05):
+                c = base(lt, (hz0 + hz1) / 2 + 5)
+                pygame.draw.circle(surf, shade(led, 0.5), (int(c[0]), int(c[1])), 5)
+                pygame.draw.circle(surf, led, (int(c[0]), int(c[1])), 3)
+            top = base((a + b) / 2, (hz0 + hz1) / 2 + 5)
+            pygame.draw.circle(surf, led, (int(top[0]), int(top[1])), 4)
 
     def draw_room(self):
         bg, v = self.room_background(self.room_id)
@@ -1117,10 +1314,9 @@ class Game:
     def draw_prop(self, v, kind, x, y, t):
         sx, sy = v.p(x, y)
         if kind == "pod":
-            img = self.art.spr["cryo_pod"]
-            self.shadow(v, x, y, 46)
-            bob = math.sin(t * 1.6 + x) * 1.5
-            self.blit_bottom(img, sx, sy + 8)
+            img = self.art.spr["cryo_rack"]
+            self.shadow(v, x, y, 44, 20)
+            self.blit_bottom(img, sx, sy + 10)
             # status light pulse + frost breath
             warm = min(1.0, self.cryo_warm / CRYO_SECONDS)
             col = mix_col((80, 230, 255), (255, 90, 60), warm)
