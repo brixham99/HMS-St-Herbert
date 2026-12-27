@@ -1313,17 +1313,23 @@ class Game:
 
     def draw_prop(self, v, kind, x, y, t):
         sx, sy = v.p(x, y)
-        if kind == "pod":
+        if kind in ("pod_n", "pod_w"):
+            # Wall-mounted cryo bay. The sprite's back is on its upper-right side, so it
+            # sits flush on the north-east wall; mirrored, it sits flush on the north-west wall.
             img = self.art.spr["cryo_rack"]
-            self.shadow(v, x, y, 44, 20)
+            if kind == "pod_n":
+                ax, ay = x + 0.66, y + 0.88
+            else:
+                img = pygame.transform.flip(img, True, False)
+                ax, ay = x + 0.88, y + 0.66
+            sx, sy = v.p(ax, ay)
             self.blit_bottom(img, sx, sy + 10)
-            # status light pulse + frost breath
+            # status light pulse
             warm = min(1.0, self.cryo_warm / CRYO_SECONDS)
             col = mix_col((80, 230, 255), (255, 90, 60), warm)
-            pulse = 0.6 + 0.4 * math.sin(t * 3 + x * 2)
-            pygame.draw.circle(self.screen, col, (int(sx + 30), int(sy - 6)), int(3 + 2 * pulse))
-            if warm > 0.5 and int(t * 2) % 2 == 0:
-                pygame.draw.circle(self.screen, (255, 120, 80), (int(sx - 34), int(sy - 10)), 3)
+            pulse = 0.6 + 0.4 * math.sin(t * 3 + x * 2 + y * 2)
+            lx = sx + (24 if kind == "pod_n" else -24)
+            pygame.draw.circle(self.screen, col, (int(lx), int(sy - 4)), int(2 + 2 * pulse))
         elif kind == "helm":
             img = self.art.spr["helm"]
             self.shadow(v, x, y, 80, 36)

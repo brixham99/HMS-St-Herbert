@@ -160,18 +160,26 @@ PROPS = {
     "captains": [("crate", 5.6, 1.4)],
     "forward_spine": [],
     "port_airlock": [("crate", 1.2, 4.6)],
-    # Tall data-centre cryo racks in aisle rows: a back row along the north bulkhead and a
-    # front row split either side of the south doorway lane, leaving the cross aisle
-    # between the port and starboard doors and the centre of the chamber walkable.
-    "port_cryo": [("pod", 1.5, 2.0), ("pod", 2.8, 2.0), ("pod", 4.1, 2.0), ("pod", 5.4, 2.0),
-                  ("pod", 1.5, 6.3), ("pod", 2.8, 6.3)],
-    "starboard_cryo": [("pod", 1.5, 2.0), ("pod", 2.8, 2.0), ("pod", 4.1, 2.0), ("pod", 5.4, 2.0), ("pod", 6.7, 2.0),
-                       ("pod", 1.5, 6.3), ("pod", 2.8, 6.3)],
+    # Wall-mounted cryo bays (Alien 8 style), flush against the back bulkheads:
+    # "pod_n" backs onto the north-east wall (y = 0), "pod_w" onto the north-west wall
+    # (x = 0), skipping doorways. The middle of each chamber is left open.
+    "port_cryo": [("pod_n", 0.9, 0.0), ("pod_n", 2.15, 0.0), ("pod_n", 3.4, 0.0), ("pod_n", 4.65, 0.0),
+                  ("pod_n", 5.9, 0.0),
+                  ("pod_w", 0.0, 0.9), ("pod_w", 0.0, 2.15),
+                  ("pod_w", 0.0, 5.85), ("pod_w", 0.0, 7.1)],
+    "starboard_cryo": [("pod_n", 0.9, 0.0), ("pod_n", 2.15, 0.0), ("pod_n", 3.4, 0.0), ("pod_n", 4.65, 0.0),
+                       ("pod_n", 5.9, 0.0), ("pod_n", 7.15, 0.0), ("pod_n", 8.4, 0.0),
+                       ("pod_w", 0.0, 0.9), ("pod_w", 0.0, 2.15),
+                       ("pod_w", 0.0, 5.85), ("pod_w", 0.0, 7.1)],
+    "port_cryo_annex": [("pod_n", 1.0, 0.0), ("pod_n", 2.25, 0.0), ("pod_n", 3.5, 0.0), ("pod_n", 4.75, 0.0),
+                        ("pod_n", 6.0, 0.0),
+                        ("pod_w", 0.0, 5.0), ("pod_w", 0.0, 6.25)],
+    "sb_cryo_annex": [("pod_n", 1.0, 0.0), ("pod_n", 2.25, 0.0), ("pod_n", 3.5, 0.0), ("pod_n", 4.75, 0.0),
+                      ("pod_n", 6.0, 0.0),
+                      ("pod_w", 0.0, 5.0), ("pod_w", 0.0, 6.25)],
     "computer_core": [("console_deco", 6.6, 1.2), ("console_deco", 1.2, 6.6)],
     "starboard_airlock": [("crate", 4.6, 1.2)],
     "port_wing": [("crate", 1.2, 4.6)],
-    "port_cryo_annex": [("pod", 1.6, 2.1), ("pod", 5.4, 2.1)],
-    "sb_cryo_annex": [("pod", 1.6, 2.1), ("pod", 5.4, 2.1)],
     "medbay": [("medbay", 6.4, 1.4)],
     "comms": [("console_deco", 6.6, 1.2)],
     "crew_quarters": [("crate", 6.6, 5.6)],
@@ -200,7 +208,7 @@ PROPS = {
 }
 
 FOOT = {  # half extents (hx, hy) of solid props
-    "pod": (0.48, 0.48), "crate": (0.5, 0.5), "console_deco": (0.55, 0.4), "helm": (1.25, 0.6),
+    "pod_n": (0.62, 0.30), "pod_w": (0.30, 0.62), "crate": (0.5, 0.5), "console_deco": (0.55, 0.4), "helm": (1.25, 0.6),
     "drive_core": (0.8, 0.8), "medbay": (0.8, 0.55), "system": (0.55, 0.42), "robot": (0.42, 0.42),
 }
 
@@ -363,7 +371,7 @@ def validate():
             problems.append(f"system {sid} outside its room")
     for room, props in PROPS.items():
         for t, x, y in props:
-            if not inside(room, x, y, 0.5):
+            if not inside(room, x, y, 0.0 if t in ("pod_n", "pod_w") else 0.5):
                 problems.append(f"prop {t} outside {room}")
     # the sealed bulkhead is only a shortcut: everything stays reachable without it
     pre = reachable(unlocked=False)
