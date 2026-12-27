@@ -67,18 +67,18 @@ ALIEN_INFO = {
 }
 
 MAP_SHORT = {
-    "bridge": "Bridge", "sensor_dome": "Sensor Dome", "astrogation": "Astrogation", "captains": "Captain's Room",
+    "bridge": "Bridge", "sensor_dome": "Sensor Dome", "astrogation": "Astrog.", "captains": "Captain",
     "forward_spine": "Forward Spine", "port_airlock": "Port Airlock", "port_cryo": "Port Cryo",
-    "computer_core": "Computer Core", "starboard_cryo": "Starboard Cryo", "starboard_airlock": "Stbd Airlock",
-    "port_wing": "Port Wing", "port_cryo_annex": "Port Cryo Antechamber", "medbay": "Medbay", "comms": "Comms",
-    "crew_quarters": "Crew Quarters", "sb_cryo_annex": "Stbd Cryo Antechamber", "starboard_wing": "Stbd Wing",
+    "computer_core": "Comp Core", "starboard_cryo": "Stbd Cryo", "starboard_airlock": "Stbd Airlock",
+    "port_wing": "Port Wing", "port_cryo_annex": "Port Cryo Ante", "medbay": "Medbay", "comms": "Comms",
+    "crew_quarters": "Crew Quarters", "sb_cryo_annex": "Stbd Cryo Ante", "starboard_wing": "Stbd Wing",
     "port_tube": "Port Tube", "galley": "Galley", "spine_junction": "Spine Junction", "cargo": "Cargo Bay",
     "starboard_tube": "Stbd Tube", "port_conduit": "Port Conduit", "port_waist": "Port Waist", "waist": "Waist",
     "starboard_waist": "Stbd Waist", "sb_conduit": "Stbd Conduit", "port_plasma": "Port Plasma",
-    "aft_spine": "Aft Spine", "sb_plasma": "Stbd Plasma", "port_stabiliser": "Port Stabiliser",
-    "port_nacelle": "Port Nacelle", "coolant": "Coolant", "engineering": "Engineering", "robotics": "Robotics Bay",
-    "sb_nacelle": "Stbd Nacelle", "sb_stabiliser": "Stbd Stabiliser", "battery": "Battery Room",
-    "reactor": "Reactor Core", "hyperspace": "Hyperspace Drive", "aft_store": "Aft Store",
+    "aft_spine": "Aft Spine", "sb_plasma": "Stbd Plasma", "port_stabiliser": "Port Stab.",
+    "port_nacelle": "Port Nacelle", "coolant": "Coolant", "engineering": "Eng.", "robotics": "Robot Bay",
+    "sb_nacelle": "Stbd Nacelle", "sb_stabiliser": "Stbd Stab.", "battery": "Battery Room",
+    "reactor": "Reactor Core", "hyperspace": "Hyper Drive", "aft_store": "Aft Store",
 }
 
 
@@ -901,10 +901,25 @@ class Game:
                     pygame.draw.circle(surf, shade(base, 1.35), (int(c[0] - 24), int(c[1])), 2)
                     pygame.draw.circle(surf, shade(base, 1.35), (int(c[0] + 24), int(c[1])), 2)
                 if st["kind"] == "tube":
-                    # grating lines
-                    a = v.p(x + 0.5, y)
-                    b = v.p(x + 0.5, y + 1)
-                    pygame.draw.line(surf, shade(base, 0.6), a, b, 1)
+                    # isometric metallic floor grating: recessed dark slots with a lit lip
+                    dark = shade(base, 0.45)
+                    lip = shade(base, 1.45)
+                    for f in (0.25, 0.5, 0.75):
+                        a = v.p(x + f, y + 0.06)
+                        b = v.p(x + f, y + 0.94)
+                        pygame.draw.line(surf, dark, a, b, 2)
+                        pygame.draw.line(surf, lip, (a[0] + 1, a[1]), (b[0] + 1, b[1]), 1)
+                        a = v.p(x + 0.06, y + f)
+                        b = v.p(x + 0.94, y + f)
+                        pygame.draw.line(surf, dark, a, b, 2)
+                        pygame.draw.line(surf, lip, (a[0], a[1] + 1), (b[0], b[1] + 1), 1)
+                    # frame edge and corner bolts
+                    pts = [v.p(x + 0.04, y + 0.04), v.p(x + 0.96, y + 0.04),
+                           v.p(x + 0.96, y + 0.96), v.p(x + 0.04, y + 0.96)]
+                    pygame.draw.polygon(surf, shade(base, 1.25), pts, 1)
+                    for cx, cy in ((0.12, 0.12), (0.88, 0.12), (0.12, 0.88), (0.88, 0.88)):
+                        c = v.p(x + cx, y + cy)
+                        pygame.draw.circle(surf, shade(base, 1.6), (int(c[0]), int(c[1])), 1)
         if st["kind"] == "cryo":
             frost = pygame.Surface((W, H), pygame.SRCALPHA)
             for i in range(40):
@@ -972,6 +987,39 @@ class Game:
                 b = base(length, z)
                 pygame.draw.line(surf, shade(col, k), a, b, 6)
                 pygame.draw.line(surf, shade(col, k * 1.3), (a[0], a[1] - 2), (b[0], b[1] - 2), 1)
+        # Jefferies tubes / conduits: vertical bulkhead ribs, pipe clamps and glowing junction nodes
+        if st["kind"] == "tube":
+            rib = shade(wc, 1.35)
+            rib_dark = shade(wc, 0.5)
+            glow = pygame.Surface(surf.get_size(), pygame.SRCALPHA)
+            for i in range(length * 2 + 1):
+                t = i * 0.5
+                if t <= 0.05 or t >= length - 0.05:
+                    continue
+                if side in room.doors:
+                    da, db = room.door_span(side)
+                    if da - 0.2 <= t <= db + 0.2:
+                        continue
+                a = base(t, WALL_H - 4)
+                b = base(t, 3)
+                pygame.draw.line(surf, rib_dark, (a[0] + 2, a[1]), (b[0] + 2, b[1]), 2)
+                pygame.draw.line(surf, rib, a, b, 3)
+                pygame.draw.line(surf, shade(wc, 1.7), (a[0] - 1, a[1]), (b[0] - 1, b[1]), 1)
+                # clamps where the rib crosses the two pipe runs
+                for z, pcol in ((WALL_H - 40, (255, 170, 90)), (WALL_H - 52, (130, 200, 255))):
+                    c = base(t, z)
+                    pygame.draw.rect(surf, shade(wc, 0.55), (c[0] - 4, c[1] - 6, 8, 12), border_radius=2)
+                    pygame.draw.rect(surf, shade(pcol, k), (c[0] - 3, c[1] - 5, 6, 10), 1, border_radius=2)
+                if i % 2 == 0:
+                    # glowing junction node low on every other rib
+                    c = base(t, 16)
+                    ncol = st["accent"] if (i // 2) % 2 == 0 else (110, 220, 255)
+                    pygame.draw.circle(glow, (*ncol, 55), (int(c[0]), int(c[1])), 11)
+                    pygame.draw.circle(glow, (*ncol, 80), (int(c[0]), int(c[1])), 7)
+                    pygame.draw.circle(surf, shade(wc, 0.45), (int(c[0]), int(c[1])), 5)
+                    pygame.draw.circle(surf, ncol, (int(c[0]), int(c[1])), 3)
+                    pygame.draw.circle(surf, (255, 255, 255), (int(c[0] - 1), int(c[1] - 1)), 1)
+            surf.blit(glow, (0, 0))
         # top edge
         pygame.draw.line(surf, shade(wc, 1.4), (p0[0], p0[1] - WALL_H), (p1[0], p1[1] - WALL_H), 3)
         # windows on bridge / lab
@@ -1235,10 +1283,19 @@ class Game:
         rem = self.cryo_remaining()
         warm = min(1.0, self.cryo_warm / CRYO_SECONDS)
         col = mix_col((140, 220, 255), (255, 110, 80), warm)
-        cryo = f"CRYO {temp:.0f}°C    {fmt_time(rem)}"
-        if self.fixed["cryo_support"]:
-            cryo += "   (thaw slowed)"
+        # The thaw-slowed note lives on its own badge on the second header line, so the
+        # right-aligned CRYO readout can never run into the SCORE even with 5+ digits.
+        cryo = f"CRYO {temp:.0f}°C   {fmt_time(rem)}"
         self.text(cryo, "hud", col, (W - 18, 9), "topright", shadow=False)
+        if self.fixed["cryo_support"]:
+            bf = self.fonts["smallb"]
+            bimg = bf.render("THAW SLOWED", True, (150, 240, 255))
+            badge = bimg.get_rect(topright=(W - 18, 38))
+            badge.inflate_ip(18, 6)
+            pygame.draw.rect(scr, (12, 40, 60), badge, border_radius=badge.height // 2)
+            pygame.draw.rect(scr, (90, 220, 255), badge, 2, border_radius=badge.height // 2)
+            pygame.draw.circle(scr, (120, 240, 255), (badge.left + 9, badge.centery), 3)
+            scr.blit(bimg, bimg.get_rect(midright=(badge.right - 8, badge.centery)))
         self.draw_minimap()
         # bottom bar
         pygame.draw.rect(scr, (10, 12, 24), (0, H - BOTTOM_H, W, BOTTOM_H))
@@ -1303,6 +1360,25 @@ class Game:
         scr.blit(surf, (0, 0))
         return rects
 
+    def fit_map_label(self, label, max_w):
+        """Wrap a map label into lines no wider than max_w, shrinking the font if a
+        single word is still too wide, so labels always stay inside their room box."""
+        words = label.split()
+        for size in range(11, 6, -1):
+            f = load_font(size, bold=True)
+            lines, cur = [], ""
+            for wd in words:
+                trial = (cur + " " + wd).strip()
+                if f.size(trial)[0] > max_w and cur:
+                    lines.append(cur)
+                    cur = wd
+                else:
+                    cur = trial
+            lines.append(cur)
+            if len(lines) <= 3 and all(f.size(ln)[0] <= max_w for ln in lines):
+                return f, lines
+        return f, lines
+
     def draw_room_icon(self, surf, rid, rect):
         cx, cy = rect.center
         if ship.STYLES[ship.ROOMS[rid].style]["kind"] == "cryo":
@@ -1362,24 +1438,16 @@ class Game:
         wpx = (gx1 - gx0 + 1) * cell
         rects = self.ship_cells(W // 2 - wpx // 2 + 130, 104, cell)
         # names for visited rooms, wrapped to fit inside each cell
-        f = load_font(11, bold=True)
         for rid, rect in rects.items():
             if rid not in self.visited:
                 continue
-            words = MAP_SHORT.get(rid, ship.ROOMS[rid].name).split()
-            lines, cur = [], ""
-            for wd in words:
-                trial = (cur + " " + wd).strip()
-                if f.size(trial)[0] > rect.width - 6 and cur:
-                    lines.append(cur)
-                    cur = wd
-                else:
-                    cur = trial
-            lines.append(cur)
+            # rect.width - 8 leaves at least a 4px margin on both sides of the box
+            f, lines = self.fit_map_label(MAP_SHORT.get(rid, ship.ROOMS[rid].name), rect.width - 8)
             top = rect.centery + 6
+            lh = f.get_height() - 1
             for i, ln in enumerate(lines[:3]):
                 img = f.render(ln, True, (240, 244, 252))
-                yy = top + (i - (len(lines[:3]) - 1) / 2) * 12
+                yy = top + (i - (len(lines[:3]) - 1) / 2) * lh
                 self.screen.blit(img, img.get_rect(center=(rect.centerx, yy)))
         # legend
         lx = 40
