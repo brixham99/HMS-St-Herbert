@@ -1,0 +1,373 @@
+"""HMS St Herbert: the deck plan (data) and the pure logic shared by the game and the self-test.
+
+Each room sits on a deck grid at (gx, gy). gy grows towards the stern, gx towards
+starboard, so the occupied cells draw the silhouette of the ship: pointed bow at
+the top, wide midships with the cryo bays, a waist, and twin engine nacelles aft.
+
+Room coordinates: x runs along the north-east wall (screen down-right), y along
+the north-west wall (screen down-left). A door on side N (y = 0) leads to the
+room at (gx, gy - 1); S to (gx, gy + 1); W (x = 0) to (gx - 1, gy); E to (gx + 1, gy).
+"""
+from __future__ import annotations
+
+from collections import deque
+
+SIDES = ("N", "E", "S", "W")
+OPPOSITE = {"N": "S", "S": "N", "E": "W", "W": "E"}
+SIDE_STEP = {"N": (0, -1), "S": (0, 1), "W": (-1, 0), "E": (1, 0)}
+DIRS = {"N": (0, -1), "S": (0, 1), "E": (1, 0), "W": (-1, 0)}
+FACING_ORDER = ("E", "S", "W", "N")          # clockwise on screen; Right turns +1
+DOOR_W = 2
+
+# Floor / wall palettes per room type.
+STYLES = {
+    "bridge":   dict(f1=(52, 66, 104), f2=(40, 52, 86), wall=(58, 70, 104), trim=(90, 200, 255), accent=(120, 220, 255), kind="bridge"),
+    "lab":      dict(f1=(60, 70, 92), f2=(50, 60, 80), wall=(62, 74, 100), trim=(110, 190, 240), accent=(150, 220, 255), kind="lab"),
+    "corridor": dict(f1=(78, 84, 96), f2=(66, 72, 84), wall=(84, 90, 104), trim=(230, 170, 60), accent=(255, 200, 90), kind="corridor"),
+    "cryo":     dict(f1=(70, 100, 124), f2=(58, 86, 110), wall=(78, 112, 138), trim=(170, 235, 255), accent=(190, 245, 255), kind="cryo"),
+    "computer": dict(f1=(48, 56, 76), f2=(40, 47, 66), wall=(50, 60, 84), trim=(80, 230, 160), accent=(90, 255, 170), kind="computer"),
+    "airlock":  dict(f1=(92, 88, 84), f2=(78, 74, 72), wall=(96, 90, 86), trim=(240, 200, 70), accent=(255, 210, 80), kind="airlock"),
+    "medbay":   dict(f1=(150, 160, 166), f2=(134, 144, 152), wall=(160, 176, 182), trim=(80, 220, 170), accent=(120, 255, 200), kind="medbay"),
+    "quarters": dict(f1=(96, 82, 78), f2=(84, 70, 68), wall=(104, 88, 84), trim=(230, 150, 110), accent=(255, 180, 130), kind="quarters"),
+    "cargo":    dict(f1=(84, 80, 70), f2=(72, 68, 60), wall=(90, 84, 72), trim=(230, 180, 50), accent=(255, 200, 60), kind="cargo"),
+    "tube":     dict(f1=(56, 60, 66), f2=(46, 50, 56), wall=(60, 64, 72), trim=(255, 140, 50), accent=(255, 160, 70), kind="tube"),
+    "nacelle":  dict(f1=(62, 58, 84), f2=(52, 48, 72), wall=(66, 60, 90), trim=(180, 120, 255), accent=(200, 140, 255), kind="nacelle"),
+    "engineer": dict(f1=(80, 76, 70), f2=(68, 64, 60), wall=(86, 80, 72), trim=(255, 150, 60), accent=(255, 170, 80), kind="engineer"),
+    "reactor":  dict(f1=(58, 66, 70), f2=(48, 56, 60), wall=(60, 70, 76), trim=(120, 255, 200), accent=(140, 255, 210), kind="reactor"),
+    "drive":    dict(f1=(54, 50, 84), f2=(44, 42, 72), wall=(58, 52, 92), trim=(170, 130, 255), accent=(190, 150, 255), kind="drive"),
+}
+
+START_ROOM = "crew_quarters"
+
+# id: (name, grid, size (w, h), style)
+ROOM_DEFS = {
+    "bridge":            ("The Bridge",                 (4, 0), (7, 7), "bridge"),
+    "sensor_dome":       ("Forward Sensor Dome",        (3, 1), (7, 7), "lab"),
+    "astrogation":       ("Astrogation Suite",          (4, 1), (7, 7), "lab"),
+    "captains":          ("Captain's Ready Room",       (5, 1), (7, 7), "quarters"),
+    "forward_spine":     ("Forward Spine Corridor",     (4, 2), (8, 6), "corridor"),
+    "port_airlock":      ("Port Airlock",               (2, 3), (6, 6), "airlock"),
+    "port_cryo":         ("Port Cryo Chamber",          (3, 3), (9, 8), "cryo"),
+    "computer_core":     ("Central Computer Core",      (4, 3), (8, 8), "computer"),
+    "starboard_cryo":    ("Starboard Cryo Chamber",     (5, 3), (9, 8), "cryo"),
+    "starboard_airlock": ("Starboard Airlock",          (6, 3), (6, 6), "airlock"),
+    "port_wing":         ("Port Wing Gallery",          (1, 4), (7, 6), "corridor"),
+    "port_cryo_annex":   ("Port Cryo Antechamber",      (2, 4), (7, 7), "cryo"),
+    "medbay":            ("Medbay",                     (3, 4), (8, 7), "medbay"),
+    "comms":             ("Comms & Telemetry",          (4, 4), (8, 8), "computer"),
+    "crew_quarters":     ("Crew Quarters",              (5, 4), (8, 7), "quarters"),
+    "sb_cryo_annex":     ("Starboard Cryo Antechamber", (6, 4), (7, 7), "cryo"),
+    "starboard_wing":    ("Starboard Wing Gallery",     (7, 4), (7, 6), "corridor"),
+    "port_tube":         ("Port Jefferies Tube",        (2, 5), (5, 8), "tube"),
+    "galley":            ("Galley & Mess",              (3, 5), (8, 7), "quarters"),
+    "spine_junction":    ("Spine Junction",             (4, 5), (8, 8), "corridor"),
+    "cargo":             ("Cargo Bay",                  (5, 5), (9, 8), "cargo"),
+    "starboard_tube":    ("Starboard Jefferies Tube",   (6, 5), (5, 8), "tube"),
+    "port_conduit":      ("Port Maintenance Conduit",   (2, 6), (5, 7), "tube"),
+    "port_waist":        ("Port Waist Passage",         (3, 6), (7, 6), "corridor"),
+    "waist":             ("Waist Corridor",             (4, 6), (7, 6), "corridor"),
+    "starboard_waist":   ("Starboard Waist Passage",    (5, 6), (7, 6), "corridor"),
+    "sb_conduit":        ("Starboard Maintenance Conduit", (6, 6), (5, 7), "tube"),
+    "port_plasma":       ("Port Plasma Conduit",        (2, 7), (6, 7), "nacelle"),
+    "aft_spine":         ("Aft Spine Corridor",         (4, 7), (7, 7), "corridor"),
+    "sb_plasma":         ("Starboard Plasma Conduit",   (6, 7), (6, 7), "nacelle"),
+    "port_stabiliser":   ("Port Nacelle Stabiliser",    (1, 8), (7, 7), "nacelle"),
+    "port_nacelle":      ("Port Nacelle",               (2, 8), (7, 7), "nacelle"),
+    "coolant":           ("Coolant Junction",           (3, 8), (7, 7), "reactor"),
+    "engineering":       ("Main Engineering",           (4, 8), (9, 8), "engineer"),
+    "robotics":          ("Robotics Maintenance Bay",   (5, 8), (8, 7), "engineer"),
+    "sb_nacelle":        ("Starboard Nacelle",          (6, 8), (7, 7), "nacelle"),
+    "sb_stabiliser":     ("Starboard Nacelle Stabiliser", (7, 8), (7, 7), "nacelle"),
+    "battery":           ("Auxiliary Battery Room",     (2, 9), (6, 6), "nacelle"),
+    "reactor":           ("Reactor Core",               (3, 9), (7, 7), "reactor"),
+    "hyperspace":        ("Hyperspace Drive Chamber",   (4, 9), (8, 8), "drive"),
+    "aft_store":         ("Aft Engineering Store",      (5, 9), (7, 6), "cargo"),
+}
+
+# Explicit links (room, side). Every adjacency we want joined is listed once.
+LINKS = [
+    ("bridge", "S"), ("sensor_dome", "E"), ("astrogation", "E"), ("astrogation", "S"),
+    ("forward_spine", "S"),
+    ("port_airlock", "E"), ("port_cryo", "E"), ("computer_core", "E"), ("starboard_cryo", "E"),
+    ("port_cryo", "S"), ("computer_core", "S"), ("starboard_cryo", "S"),
+    ("port_wing", "E"), ("port_cryo_annex", "E"), ("medbay", "E"), ("comms", "E"),
+    ("crew_quarters", "E"), ("sb_cryo_annex", "E"),
+    ("port_cryo_annex", "S"), ("medbay", "S"), ("comms", "S"), ("crew_quarters", "S"), ("sb_cryo_annex", "S"),
+    ("port_tube", "E"), ("galley", "E"), ("spine_junction", "E"), ("cargo", "E"),
+    ("galley", "S"), ("spine_junction", "S"), ("cargo", "S"),
+    ("port_tube", "S"), ("starboard_tube", "S"),
+    ("port_conduit", "E"), ("port_conduit", "S"), ("starboard_waist", "E"), ("sb_conduit", "S"),
+    ("port_waist", "E"), ("waist", "E"),
+    ("waist", "S"),
+    ("port_plasma", "S"), ("sb_plasma", "S"), ("aft_spine", "S"),
+    ("port_stabiliser", "E"), ("port_nacelle", "E"), ("coolant", "E"), ("engineering", "E"),
+    ("robotics", "E"), ("sb_nacelle", "E"),
+    ("port_nacelle", "S"), ("coolant", "S"), ("engineering", "S"), ("robotics", "S"),
+]
+
+# A sealed maintenance bulkhead: opened when the repaired Spine robot unlocks it.
+# Sealed at the start; the repaired Spine Robot unlocks it, opening an aft shortcut.
+LOCKED = ("engineering", "E", "robotics")
+
+PART_NAMES = {
+    "circuit_board": "Circuit Board",
+    "fusion_cell": "Fusion Cell",
+    "spanner": "Spanner",
+    "optical_core": "Optical Core",
+    "coolant": "Cryo Coolant Canister",
+    "nav_chip": "Hyperspace Nav Chip",
+}
+
+# Repairable systems: id -> dict(kind, name, room, part, pos)
+SYSTEMS = {
+    "mainframe":     dict(kind="computer", name="Mainframe", room="computer_core", part="circuit_board", pos=(1.5, 1.3)),
+    "astrogation":   dict(kind="computer", name="Astrogation Computer", room="astrogation", part="nav_chip", pos=(1.4, 5.6)),
+    "cryo_support":  dict(kind="computer", name="Cryo Life-Support Computer", room="port_cryo", part="coolant", pos=(7.6, 1.2)),
+    "comms_array":   dict(kind="computer", name="Comms Array", room="comms", part="optical_core", pos=(1.5, 1.3)),
+    "reactor_ctrl":  dict(kind="computer", name="Reactor Control", room="reactor", part="fusion_cell", pos=(5.6, 1.2)),
+    "port_relay":    dict(kind="electronics", name="Port Nacelle Relay", room="port_stabiliser", part="fusion_cell", pos=(3.5, 1.2)),
+    "sb_relay":      dict(kind="electronics", name="Starboard Nacelle Relay", room="sb_stabiliser", part="circuit_board", pos=(3.5, 1.2)),
+    "junction_box":  dict(kind="electronics", name="Conduit Junction Box", room="port_conduit", part="spanner", pos=(4.0, 1.6)),
+    "hyper_coil":    dict(kind="electronics", name="Hyperspace Coil", room="hyperspace", part="optical_core", pos=(6.6, 1.3)),
+    "robot_eng":     dict(kind="robot", name="Engineering Robot", room="engineering", part="spanner", pos=(2.2, 5.6)),
+    "robot_bay":     dict(kind="robot", name="Robotics Bay Robot", room="robotics", part="circuit_board", pos=(5.8, 4.8)),
+    "robot_cargo":   dict(kind="robot", name="Cargo Robot", room="cargo", part="fusion_cell", pos=(6.8, 5.6)),
+    "robot_spine":   dict(kind="robot", name="Spine Robot", room="spine_junction", part="coolant", pos=(1.8, 5.8)),
+}
+
+# Loose parts on the floor: (part, room, x, y)
+PARTS = [
+    ("circuit_board", "captains", 3.5, 4.0),
+    ("circuit_board", "starboard_wing", 3.5, 3.0),
+    ("circuit_board", "battery", 3.0, 3.0),
+    ("fusion_cell", "sensor_dome", 3.5, 4.0),
+    ("fusion_cell", "port_wing", 3.5, 3.0),
+    ("fusion_cell", "sb_nacelle", 3.5, 3.5),
+    ("spanner", "galley", 4.0, 3.5),
+    ("spanner", "aft_store", 3.5, 3.0),
+    ("optical_core", "starboard_airlock", 3.0, 3.0),
+    ("optical_core", "port_plasma", 3.0, 3.5),
+    ("coolant", "starboard_cryo", 4.5, 4.0),
+    ("coolant", "coolant", 3.5, 4.0),
+    ("nav_chip", "port_airlock", 3.0, 3.0),
+]
+
+# Scenery props: room -> [(type, x, y)]. Props are solid.
+PROPS = {
+    "bridge": [("helm", 3.5, 1.6)],
+    "sensor_dome": [("console_deco", 1.2, 1.2), ("crate", 5.6, 5.4)],
+    "astrogation": [("console_deco", 5.6, 1.2)],
+    "captains": [("crate", 5.6, 1.4)],
+    "forward_spine": [],
+    "port_airlock": [("crate", 1.2, 4.6)],
+    "port_cryo": [("pod", 1.3, 1.3), ("pod", 2.7, 1.3), ("pod", 4.1, 1.3), ("pod", 5.5, 1.3),
+                  ("pod", 1.3, 6.4), ("pod", 2.7, 6.4), ("pod", 4.1, 6.4), ("pod", 5.5, 6.4), ("pod", 6.9, 6.4)],
+    "starboard_cryo": [("pod", 1.3, 1.3), ("pod", 2.7, 1.3), ("pod", 4.1, 1.3), ("pod", 5.5, 1.3), ("pod", 6.9, 1.3),
+                       ("pod", 1.3, 6.4), ("pod", 2.7, 6.4), ("pod", 4.1, 6.4), ("pod", 5.5, 6.4), ("pod", 6.9, 6.4)],
+    "computer_core": [("console_deco", 6.6, 1.2), ("console_deco", 1.2, 6.6)],
+    "starboard_airlock": [("crate", 4.6, 1.2)],
+    "port_wing": [("crate", 1.2, 4.6)],
+    "port_cryo_annex": [("pod", 1.3, 1.3), ("pod", 5.6, 1.3)],
+    "sb_cryo_annex": [("pod", 1.3, 1.3), ("pod", 5.6, 1.3)],
+    "medbay": [("medbay", 6.4, 1.4)],
+    "comms": [("console_deco", 6.6, 1.2)],
+    "crew_quarters": [("crate", 6.6, 5.6)],
+    "starboard_wing": [("crate", 5.6, 4.6)],
+    "galley": [("crate", 6.6, 1.3)],
+    "spine_junction": [],
+    "cargo": [("crate", 1.3, 1.3), ("crate", 2.6, 1.3), ("crate", 1.3, 6.6), ("crate", 7.6, 1.4)],
+    "port_waist": [],
+    "waist": [],
+    "starboard_waist": [],
+    "port_plasma": [],
+    "aft_spine": [],
+    "sb_plasma": [],
+    "port_stabiliser": [],
+    "port_nacelle": [("crate", 5.6, 5.4)],
+    "coolant": [("crate", 5.6, 5.4)],
+    "engineering": [("console_deco", 7.6, 1.2), ("crate", 7.6, 6.6)],
+    "robotics": [("crate", 1.3, 1.3), ("console_deco", 6.6, 1.2)],
+    "sb_nacelle": [],
+    "sb_stabiliser": [],
+    "battery": [("crate", 4.6, 4.6)],
+    "reactor": [("drive_core", 1.6, 1.8)],
+    "hyperspace": [("drive_core", 3.8, 2.2)],
+    "aft_store": [("crate", 1.3, 4.6), ("crate", 5.6, 1.3)],
+    "port_tube": [], "starboard_tube": [], "port_conduit": [], "sb_conduit": [],
+}
+
+FOOT = {  # half extents (hx, hy) of solid props
+    "pod": (0.48, 0.48), "crate": (0.5, 0.5), "console_deco": (0.55, 0.4), "helm": (1.25, 0.6),
+    "drive_core": (0.8, 0.8), "medbay": (0.8, 0.55), "system": (0.55, 0.42), "robot": (0.42, 0.42),
+}
+
+# Aliens: room -> [(species, x, y)]
+ALIENS = {
+    "forward_spine": [("gremlin", 4.0, 3.0)],
+    "port_wing": [("crab", 3.0, 3.0)],
+    "starboard_wing": [("jelly", 3.0, 2.0)],
+    "port_cryo_annex": [("jelly", 3.5, 4.5)],
+    "sb_cryo_annex": [("crab", 3.5, 4.5)],
+    "port_tube": [("crab", 2.5, 4.0)],
+    "starboard_tube": [("crab", 2.5, 3.0)],
+    "port_conduit": [("crab", 2.5, 4.5)],
+    "sb_conduit": [("gremlin", 2.5, 3.5)],
+    "galley": [("gremlin", 2.0, 4.5)],
+    "cargo": [("gremlin", 4.5, 4.0), ("crab", 3.0, 6.0)],
+    "waist": [("jelly", 3.5, 3.0)],
+    "port_waist": [("crab", 3.5, 3.0)],
+    "starboard_waist": [("gremlin", 3.5, 3.0)],
+    "port_plasma": [("jelly", 3.0, 3.5)],
+    "sb_plasma": [("jelly", 3.0, 3.5)],
+    "aft_spine": [("gremlin", 3.5, 3.5)],
+    "port_nacelle": [("crab", 3.5, 3.5)],
+    "sb_nacelle": [("jelly", 3.5, 3.5)],
+    "coolant": [("crab", 2.0, 4.5)],
+    "engineering": [("gremlin", 6.0, 3.0)],
+    "robotics": [("crab", 3.0, 3.0)],
+    "reactor": [("jelly", 4.5, 4.5)],
+    "battery": [("crab", 2.0, 2.0)],
+    "computer_core": [("jelly", 5.5, 5.5)],
+    "comms": [("gremlin", 5.5, 5.0)],
+    "medbay": [],
+}
+
+# Sparking floor hazards: room -> [(x, y, electronics id that calms it)]
+SPARKS = {
+    "port_nacelle": [(3.5, 5.0, "port_relay")],
+    "sb_nacelle": [(3.5, 2.0, "sb_relay")],
+    "sb_conduit": [(2.5, 5.0, "junction_box")],
+    "hyperspace": [(4.0, 6.0, "hyper_coil")],
+    "port_plasma": [(3.0, 5.5, "port_relay")],
+}
+
+
+class Room:
+    def __init__(self, rid):
+        name, grid, size, style = ROOM_DEFS[rid]
+        self.id = rid
+        self.name = name
+        self.grid = grid
+        self.w, self.h = size
+        self.style = style
+        self.doors = {}          # side -> (target room, target side)
+        self.locked = {}         # side -> True if sealed bulkhead
+
+    def door_span(self, side):
+        """Tiles along the wall covered by the doorway: [a, b)."""
+        length = self.w if side in ("N", "S") else self.h
+        a = (length - DOOR_W) // 2
+        return a, a + DOOR_W
+
+
+ROOMS = {rid: Room(rid) for rid in ROOM_DEFS}
+GRID = {r.grid: rid for rid, r in ROOMS.items()}
+
+
+def _link(a, side, b, locked=False):
+    ROOMS[a].doors[side] = (b, OPPOSITE[side])
+    ROOMS[b].doors[OPPOSITE[side]] = (a, side)
+    if locked:
+        ROOMS[a].locked[side] = True
+        ROOMS[b].locked[OPPOSITE[side]] = True
+
+
+for a, side in LINKS:
+    gx, gy = ROOMS[a].grid
+    dx, dy = SIDE_STEP[side]
+    b = GRID.get((gx + dx, gy + dy))
+    if b is None:
+        raise RuntimeError(f"link {a} {side} has no neighbour")
+    _link(a, side, b)
+
+_a, _s, _b = LOCKED
+_link(_a, _s, _b, locked=True)
+
+
+def neighbours(rid, unlocked=True):
+    r = ROOMS[rid]
+    for side, (b, _) in r.doors.items():
+        if unlocked or side not in r.locked:
+            yield b
+
+
+def reachable(start=START_ROOM, unlocked=True):
+    seen = {start}
+    q = deque([start])
+    while q:
+        cur = q.popleft()
+        for n in neighbours(cur, unlocked):
+            if n not in seen:
+                seen.add(n)
+                q.append(n)
+    return seen
+
+
+def path(start, goal, unlocked=True):
+    prev = {start: None}
+    q = deque([start])
+    while q:
+        cur = q.popleft()
+        if cur == goal:
+            out = []
+            while cur is not None:
+                out.append(cur)
+                cur = prev[cur]
+            return out[::-1]
+        for n in neighbours(cur, unlocked):
+            if n not in prev:
+                prev[n] = cur
+                q.append(n)
+    return None
+
+
+def validate():
+    """Return a list of problems (empty if the deck plan is sound)."""
+    problems = []
+    reach = reachable(unlocked=True)
+    if len(reach) != len(ROOMS):
+        problems.append(f"unreachable rooms: {sorted(set(ROOMS) - reach)}")
+    for rid, r in ROOMS.items():
+        for side, (b, bside) in r.doors.items():
+            o = ROOMS[b]
+            if o.doors.get(bside, (None,))[0] != rid:
+                problems.append(f"door {rid} {side} -> {b} {bside} is not reciprocated")
+            gx, gy = r.grid
+            dx, dy = SIDE_STEP[side]
+            if o.grid != (gx + dx, gy + dy):
+                problems.append(f"door {rid} {side} does not lead to the grid neighbour")
+            if (side in r.locked) != (bside in o.locked):
+                problems.append(f"locked mismatch {rid} {side}")
+    # parts suffice
+    need = {}
+    for s in SYSTEMS.values():
+        need[s["part"]] = need.get(s["part"], 0) + 1
+    have = {}
+    for p, *_ in PARTS:
+        have[p] = have.get(p, 0) + 1
+    for p, n in need.items():
+        if have.get(p, 0) < n:
+            problems.append(f"not enough {p}: need {n}, have {have.get(p, 0)}")
+    # everything is inside its room and not in a doorway lane
+    def inside(room, x, y, m=0.6):
+        r = ROOMS[room]
+        return m <= x <= r.w - m and m <= y <= r.h - m
+    for p, room, x, y in PARTS:
+        if room not in ROOMS or not inside(room, x, y):
+            problems.append(f"part {p} outside {room}")
+    for sid, s in SYSTEMS.items():
+        if not inside(s["room"], *s["pos"]):
+            problems.append(f"system {sid} outside its room")
+    for room, props in PROPS.items():
+        for t, x, y in props:
+            if not inside(room, x, y, 0.5):
+                problems.append(f"prop {t} outside {room}")
+    # the sealed bulkhead is only a shortcut: everything stays reachable without it
+    pre = reachable(unlocked=False)
+    if len(pre) != len(ROOMS):
+        problems.append(f"sealed bulkhead cuts off: {sorted(set(ROOMS) - pre)}")
+    return problems
+
+
+def ship_outline_cells():
+    return [r.grid for r in ROOMS.values()]
