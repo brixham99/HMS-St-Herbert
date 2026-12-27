@@ -18,7 +18,7 @@ The game is drawn at 1280 x 800 and the window can be resized. --fullscreen fill
 - V: switch to direct isometric movement, where the arrows / WASD move in the screen direction. Press V again to switch back.
 - Space or E: pick up a part, fit it into a computer or electronics unit, repair a robot, drop a carried part, or engage the Hyperspace Helm.
 - You can carry up to 3 parts: Circuit Board, Fusion Cell, Spanner, Optical Core, Cryo Coolant Canister and Hyperspace Nav Chip.
-- Tab: swap between Archie and Holly. M: ship map. P: pause. Esc: pause / title screen. N: sound on / off.
+- Tab: swap between Archie and Holly. M: ship map, which marks every computer, electronics unit and robot as offline or online, even in rooms you have not explored yet. P: pause. Esc: pause / title screen. N: sound on / off.
 
 ## The ship
 
@@ -32,7 +32,8 @@ The game is drawn at 1280 x 800 and the window can be resized. --fullscreen fill
 ## Files
 
 - game.py: game loop, rendering, HUD, map, title and victory screens
-- ship.py: deck plan and validation
+- ship.py: deck plan, scenery placement and validation
+- scenery.py: procedural isometric scenery (bunks, mess tables, tanks, plasma coils, deck markings)
 - audio.py: procedural sound effects and ambience
 - tools/selftest.py: headless checks and screenshots
 - tools/cut_sprites.py: chroma-keys the painted sprite art

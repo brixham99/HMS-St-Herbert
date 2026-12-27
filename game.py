@@ -16,6 +16,7 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
 import ship
+import scenery
 from audio import Sounds
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -43,11 +44,12 @@ PLAYER_SPEED = 3.1
 TURN_S = 0.2
 STEP_MIN = 0.45
 INVULN = 2.2
-FADE = 0.2
+FADE = 0.045                # each half of the flip-screen fade (~110 ms in total)
 CRYO_START = -196.0
 CRYO_SECONDS = 14 * 60          # time from -196 to 0 with life-support offline
 CRYO_SLOW = 0.55                # thaw rate once the Cryo Life-Support Computer is repaired
-ENTRY_GRACE = 1.0
+ENTRY_GRACE = 0.9           # no alien / spark damage just after walking through a door
+ALIEN_DOOR_CLEAR = 1.6      # aliens keep this far away from doorway arrival tiles
 
 DIRS = ship.DIRS
 FACING_ORDER = ship.FACING_ORDER
@@ -59,6 +61,14 @@ MOVE_KEYS = {pygame.K_UP: 1, pygame.K_w: 1, pygame.K_DOWN: -1, pygame.K_s: -1}
 ACTION_KEYS = (pygame.K_SPACE, pygame.K_e, pygame.K_RETURN)
 
 KIND_LABEL = {"computer": "COMPUTERS", "electronics": "ELECTRONICS", "robot": "ROBOTS"}
+PART_SHORT = {
+    "circuit_board": ("Circuit", "Board"),
+    "fusion_cell": ("Fusion", "Cell"),
+    "spanner": ("Spanner",),
+    "optical_core": ("Optical", "Core"),
+    "coolant": ("Cryo", "Coolant"),
+    "nav_chip": ("Nav", "Chip"),
+}
 KIND_TOTAL = {k: sum(1 for s in ship.SYSTEMS.values() if s["kind"] == k) for k in KIND_LABEL}
 
 ALIEN_INFO = {
@@ -360,6 +370,23 @@ class Game:
     def door_open(self, room, side):
         return side not in room.locked or self.unlocked
 
+    @staticmethod
+    def arrival_point(room, side):
+        """Where a player stands just after entering through the door on this side."""
+        mid_x = (room.door_span("N")[0] + room.door_span("N")[1]) / 2
+        mid_y = (room.door_span("W")[0] + room.door_span("W")[1]) / 2
+        inset = 0.75
+        return {"N": (mid_x, inset), "S": (mid_x, room.h - inset),
+                "W": (inset, mid_y), "E": (room.w - inset, mid_y)}[side]
+
+    def near_arrival(self, room, x, y, clear=None):
+        clear = ALIEN_DOOR_CLEAR if clear is None else clear
+        for side in room.doors:
+            ax, ay = self.arrival_point(room, side)
+            if math.hypot(x - ax, y - ay) < clear:
+                return True
+        return False
+
     # ---------------------------------------------------------------- collision
     def solids(self, rid):
         room = ship.ROOMS[rid]
@@ -401,8 +428,9 @@ class Game:
         for sx, sy, hx, hy in self.solids(rid):
             if abs(x - sx) < hx + r and abs(y - sy) < hy + r:
                 return True
-        for p in self.parts:
-            pass
+        if aliens and self.near_arrival(room, x, y):
+            # aliens and patrolling robots never camp on a doorway arrival tile
+            return True
         # dropped parts are not solid
         return False
 
@@ -470,7 +498,8 @@ class Game:
 
     def name_key(self, e):
         if e.key == pygame.K_RETURN:
-            name = (self.name_entry.strip() or "ACE").upper()[:8]
+            name = self.name_entry.strip()[:8] or "Ace"
+            name = name[:1].upper() + name[1:]
             self.scores.append({"name": name, "score": self.final_score, "won": self.end_reason == "won"})
             self.scores.sort(key=lambda s: -s["score"])
             self.save_scores()
@@ -478,7 +507,7 @@ class Game:
         elif e.key == pygame.K_BACKSPACE:
             self.name_entry = self.name_entry[:-1]
         elif e.unicode and (e.unicode.isalnum() or e.unicode == " ") and len(self.name_entry) < 8:
-            self.name_entry += e.unicode.upper()
+            self.name_entry += e.unicode
 
     def turn(self, d):
         i = FACING_ORDER.index(self.facing)
@@ -606,7 +635,9 @@ class Game:
             if any(it["part"] == need for it in self.inv):
                 verb = "Repair" if s["kind"] == "robot" else "Fit"
                 return f"[SPACE] {verb} {s['name']} with the {ship.PART_NAMES[need]}"
-            return f"{s['name']} is broken - needs a {ship.PART_NAMES[need]}"
+            verb = "Repair" if s["kind"] == "robot" else "Fit"
+            state = "broken" if s["kind"] == "robot" else "offline"
+            return f"{s['name']} {state} - Needs {ship.PART_NAMES[need]}"
         if self.near_helm():
             if self.all_online():
                 return "[SPACE] ENGAGE HYPERSPACE!"
@@ -723,7 +754,9 @@ class Game:
             else:
                 self.facing = "S" if dy > 0 else "N"
         dx, dy = dx / n * PLAYER_SPEED * dt, dy / n * PLAYER_SPEED * dt
+        dx, dy = self.door_guidance(dx, dy)
         moved = 0.0
+        want_dx, want_dy = dx, dy
         nx = self.px + dx
         if not self.blocked(self.room_id, nx, self.py):
             moved += abs(nx - self.px)
@@ -732,6 +765,18 @@ class Game:
         if not self.blocked(self.room_id, self.px, ny):
             moved += abs(ny - self.py)
             self.py = ny
+        if moved == 0.0 and want_dx != 0.0 and want_dy != 0.0:
+            # corner slide: if both axes are blocked, try a small sideways slide along the
+            # obstacle so the player does not snag on prop corners
+            for sx, sy in ((want_dy, -want_dx), (-want_dy, want_dx)):
+                if sx == 0 and sy == 0:
+                    continue
+                m = math.hypot(sx, sy)
+                tx, ty = self.px + sx / m * PLAYER_SPEED * dt, self.py + sy / m * PLAYER_SPEED * dt
+                if not self.blocked(self.room_id, tx, ty):
+                    self.px, self.py = tx, ty
+                    moved += PLAYER_SPEED * dt
+                    break
         if moved > 0:
             self.walk_phase += moved / 1.1
             self.step_credit += moved
@@ -744,6 +789,41 @@ class Game:
                 self.score += whole
                 self.step_credit -= whole
         self.check_exit()
+
+    def door_guidance(self, dx, dy):
+        """Walking towards a doorway that is slightly off to one side nudges the player
+        gently towards the middle of the opening, so leaving a room feels generous
+        rather than requiring pixel-perfect alignment."""
+        room = self.room
+        for side in room.doors:
+            if not self.door_open(room, side):
+                continue
+            a, b = room.door_span(side)
+            mid = (a + b) / 2
+            if side in ("N", "S"):
+                outward = dy < 0 if side == "N" else dy > 0
+                dist = self.py if side == "N" else room.h - self.py
+                off = mid - self.px
+                lateral_limit = 1.35
+            else:
+                outward = dx < 0 if side == "W" else dx > 0
+                dist = self.px if side == "W" else room.w - self.px
+                off = mid - self.py
+                lateral_limit = 1.35
+            if not outward or dist > 1.3 or abs(off) > lateral_limit or abs(off) < 0.02:
+                continue
+            pull = min(abs(off), 0.9 * math.hypot(dx, dy) + 0.02) * (1 if off > 0 else -1)
+            if side in ("N", "S"):
+                if self.direct or abs(dx) < 1e-9:
+                    nx = self.px + pull
+                    if not self.blocked(self.room_id, nx, self.py):
+                        self.px = nx
+            else:
+                if self.direct or abs(dy) < 1e-9:
+                    ny = self.py + pull
+                    if not self.blocked(self.room_id, self.px, ny):
+                        self.py = ny
+        return dx, dy
 
     def check_exit(self):
         room = self.room
@@ -795,12 +875,42 @@ class Game:
                 if placed:
                     break
         self.grace = ENTRY_GRACE
+        self.clear_arrivals(room)
         self.healed_here = False
         if target not in self.visited:
             self.visited.add(target)
             self.score += 5
             self.popup("+5")
         self.entry_pos = (self.px, self.py)
+
+    def clear_arrivals(self, room):
+        """Push any alien loitering on a doorway arrival tile further into the room."""
+        for a in self.aliens.get(room.id, []):
+            if not self.near_arrival(room, a.x, a.y):
+                continue
+            best = None
+            for side in room.doors:
+                ax, ay = self.arrival_point(room, side)
+                d = math.hypot(a.x - ax, a.y - ay)
+                if d < ALIEN_DOOR_CLEAR and (best is None or d < best[0]):
+                    best = (d, ax, ay)
+            if best is None:
+                continue
+            _, ax, ay = best
+            dx, dy = a.x - ax, a.y - ay
+            n = math.hypot(dx, dy)
+            if n < 1e-3:
+                dx, dy, n = room.w / 2 - ax, room.h / 2 - ay, math.hypot(room.w / 2 - ax, room.h / 2 - ay) or 1
+            dx, dy = dx / n, dy / n
+            for k in range(1, 16):
+                cx, cy = ax + dx * (ALIEN_DOOR_CLEAR + 0.15 + 0.1 * k), ay + dy * (ALIEN_DOOR_CLEAR + 0.15 + 0.1 * k)
+                if 0.4 < cx < room.w - 0.4 and 0.4 < cy < room.h - 0.4 and not self.blocked(room.id, cx, cy, 0.25, aliens=True):
+                    a.x, a.y = cx, cy
+                    break
+            else:
+                cx, cy = room.w / 2, room.h / 2
+                if not self.blocked(room.id, cx, cy, 0.25, aliens=True):
+                    a.x, a.y = cx, cy
 
     def hurt(self):
         self.lives -= 1
@@ -829,7 +939,7 @@ class Game:
         self.lose_kind = reason
         margin = self.cryo_remaining()
         self.time_bonus = int(margin / 2) if reason == "won" else 0
-        hearts_bonus = self.lives * 25 if reason == "won" else 0
+        hearts_bonus = max(0, min(self.lives, LIVES)) * 25 if reason == "won" else 0
         self.final_score = self.score + self.time_bonus + hearts_bonus + (500 if reason == "won" else 0)
         self.hearts_bonus = hearts_bonus
         self.snd.play("win" if reason == "won" else "gameover")
@@ -928,6 +1038,8 @@ class Game:
                     pygame.draw.polygon(surf, shade(base, 0.90), inset, 1)
         # recessed under-floor conduit trenches with glowing cables
         self.draw_floor_trenches(surf, v, room, st)
+        for kind, dx, dy in ship.DECALS.get(rid, []):
+            scenery.draw_decal(surf, v, kind, dx, dy)
         if st["kind"] == "cryo":
             frost = pygame.Surface((W, H), pygame.SRCALPHA)
             for i in range(40):
@@ -1259,8 +1371,13 @@ class Game:
         bg, v = self.room_background(self.room_id)
         self.screen.blit(bg, (0, 0))
         rid = self.room_id
-        items = []   # (depth, fn)
+        room = self.room
         t = self.title_t
+        if ship.STYLES[room.style]["kind"] in ("bridge", "lab"):
+            self.draw_viewport_stars(v, room, t)
+        if rid in ("reactor", "hyperspace"):
+            self.draw_core_pulse(v, rid, t)
+        items = []   # (depth, fn)
         for kind, x, y in ship.PROPS.get(rid, []):
             items.append((x + y + (0.8 if kind in ("drive_core",) else 0.4), lambda k=kind, x=x, y=y: self.draw_prop(v, k, x, y, t)))
         for sid, s in ship.SYSTEMS.items():
@@ -1300,6 +1417,67 @@ class Game:
             pygame.draw.rect(s, (90, 200, 255, 220), s.get_rect(), 2, border_radius=8)
             self.screen.blit(s, box)
             self.screen.blit(img, r)
+
+    def viewport_quads(self, v, room):
+        cache = self.__dict__.setdefault("_vp_cache", {})
+        key = (room.id, self.unlocked)
+        if key not in cache:
+            quads = []
+            length = room.w
+            base = lambda tt, z=0: v.p(tt, 0, z)
+            for ti in range(length):
+                if room.doors.get("N") and room.door_span("N")[0] - 1 <= ti < room.door_span("N")[1] + 1:
+                    continue
+                a = base(ti + 0.15, WALL_H - 44)
+                b = base(ti + 0.85, WALL_H - 44)
+                c = base(ti + 0.85, WALL_H - 104)
+                d = base(ti + 0.15, WALL_H - 104)
+                rnd = random.Random(room.id.__hash__() % 1000 * 31 + ti)
+                stars = [(rnd.uniform(0.08, 0.92), rnd.uniform(0.1, 0.9), rnd.uniform(0, math.tau),
+                          rnd.uniform(1.2, 3.2), rnd.random() < 0.25) for _ in range(5)]
+                quads.append(((a, b, c, d), stars, ti))
+            cache[key] = quads
+        return cache[key]
+
+    def draw_viewport_stars(self, v, room, t):
+        """Twinkling stars drifting slowly across the panoramic viewports."""
+        scr = self.screen
+        for (a, b, c, d), stars, ti in self.viewport_quads(v, room):
+            # redraw the glass so the baked-in static stars are replaced by live ones
+            pygame.draw.polygon(scr, (6, 8, 26), [a, b, c, d])
+            # faint nebula wash
+            neb = pygame.Surface((W, H), pygame.SRCALPHA)
+            pygame.draw.polygon(neb, (60, 30, 110, 55), [a, b, c, d])
+            scr.blit(neb, (0, 0))
+            for u, w, ph, sp, big in stars:
+                u = (u + t * 0.012) % 1.0
+                u = 0.06 + u * 0.88
+                # bilinear interpolation inside the parallelogram: bottom edge a->b, top edge d->c
+                bx = a[0] + (b[0] - a[0]) * u
+                by = a[1] + (b[1] - a[1]) * u
+                tx = d[0] + (c[0] - d[0]) * u
+                ty = d[1] + (c[1] - d[1]) * u
+                px = bx + (tx - bx) * w
+                py = by + (ty - by) * w
+                tw = 0.5 + 0.5 * math.sin(t * sp + ph)
+                col = (int(150 + 105 * tw), int(160 + 95 * tw), 255)
+                if big and tw > 0.55:
+                    pygame.draw.line(scr, col, (px - 3, py), (px + 3, py), 1)
+                    pygame.draw.line(scr, col, (px, py - 3), (px, py + 3), 1)
+                else:
+                    pygame.draw.circle(scr, col, (int(px), int(py)), 1 if tw < 0.6 else 2)
+            pygame.draw.polygon(scr, (120, 150, 190), [a, b, c, d], 2)
+
+    def draw_core_pulse(self, v, rid, t):
+        """Soft pulsing glow on the deck around the reactor / drive pad."""
+        for kind, x, y in ship.DECALS.get(rid, []):
+            if kind not in ("reactor_pad", "drive_pad"):
+                continue
+            col = (90, 255, 210) if kind == "reactor_pad" else (190, 140, 255)
+            pulse = 0.5 + 0.5 * math.sin(t * 2.4)
+            scenery.glow_blob(self.screen, v, x, y, 1.5, col, int(30 + 40 * pulse))
+            r = 1.0 + 0.25 * pulse
+            scenery.deck_ellipse(self.screen, v, x, y, r, col, 2)
 
     def shadow(self, v, x, y, rx, ry=None, alpha=110):
         ry = ry or rx * 0.5
@@ -1345,6 +1523,8 @@ class Game:
             img = self.art.spr["console_online"]
             self.shadow(v, x, y, 36)
             self.blit_bottom(img, sx, sy + 6)
+        elif kind in scenery.PROPS:
+            scenery.draw_prop(self.screen, v, kind, x, y, t)
         else:
             img = self.art.spr.get(kind)
             if img is None:
@@ -1363,6 +1543,7 @@ class Game:
             self.blit_bottom(img, sx, sy + 6, lift)
             if not fixed:
                 self.sparks(sx + 10, sy - 50, t, 5)
+                self.beacon(sx, sy - img.get_height() - 14, t)
             else:
                 pygame.draw.circle(self.screen, (120, 255, 160), (int(sx), int(sy - img.get_height() - 8 + lift)), 3)
         else:
@@ -1371,6 +1552,7 @@ class Game:
             self.blit_bottom(img, sx, sy + 6)
             if not fixed:
                 self.sparks(sx + 18, sy - 40, t, 4)
+                self.beacon(sx, sy - img.get_height() - 12, t)
             else:
                 # flicker scan line
                 yy = sy - 95 + (t * 30 % 30)
@@ -1386,6 +1568,17 @@ class Game:
         self.screen.blit(bg, r.inflate(10, 4))
         self.screen.blit(img2, r)
 
+    def beacon(self, x, y, t):
+        """Pulsing red warning beacon above an offline system."""
+        pulse = 0.5 + 0.5 * math.sin(t * 5.0)
+        r = int(10 + 8 * pulse)
+        g = pygame.Surface((r * 2 + 2, r * 2 + 2), pygame.SRCALPHA)
+        pygame.draw.circle(g, (255, 50, 40, int(50 + 70 * pulse)), (r + 1, r + 1), r)
+        self.screen.blit(g, (x - r - 1, y - r - 1), special_flags=pygame.BLEND_ADD)
+        pygame.draw.circle(self.screen, (120, 20, 20), (int(x), int(y)), 6)
+        pygame.draw.circle(self.screen, (int(170 + 85 * pulse), int(40 + 40 * pulse), 40), (int(x), int(y)), 4)
+        pygame.draw.circle(self.screen, (255, 200, 190), (int(x - 1), int(y - 1)), 1)
+
     def sparks(self, x, y, t, n):
         rnd = random.Random(int(t * 12))
         for i in range(n):
@@ -1397,8 +1590,18 @@ class Game:
     def draw_part(self, v, p, t):
         img = self.art.spr[p["part"]]
         sx, sy = v.p(p["x"], p["y"])
-        bob = 4 + math.sin(t * 3 + p["x"]) * 3
+        bob = 6 + math.sin(t * 3 + p["x"]) * 4
         self.shadow(v, p["x"], p["y"], 18, 9, 90)
+        pulse = 0.5 + 0.5 * math.sin(t * 3.5 + p["y"])
+        gw, gh = 64, 30
+        glow = pygame.Surface((gw, gh), pygame.SRCALPHA)
+        for i in range(3, 0, -1):
+            pygame.draw.ellipse(glow, (255, 220, 110, int((25 + 25 * pulse) * (4 - i) / 3)),
+                                (gw * (3 - i) / 6, gh * (3 - i) / 6, gw * i / 3, gh * i / 3))
+        self.screen.blit(glow, (sx - gw / 2, sy - gh / 2), special_flags=pygame.BLEND_ADD)
+        ring = pygame.Surface((gw, gh), pygame.SRCALPHA)
+        pygame.draw.ellipse(ring, (255, 230, 140, int(90 + 80 * pulse)), ring.get_rect(), 2)
+        self.screen.blit(ring, (sx - gw / 2, sy - gh / 2))
         self.blit_bottom(img, sx, sy, bob)
         # glint
         g = (math.sin(t * 5 + p["y"]) + 1) / 2
@@ -1503,20 +1706,32 @@ class Game:
         pygame.draw.rect(scr, (10, 12, 24), (0, H - BOTTOM_H, W, BOTTOM_H))
         pygame.draw.line(scr, (70, 150, 220), (0, H - BOTTOM_H), (W, H - BOTTOM_H), 2)
         mode = "Direct" if self.direct else "Turn/walk"
-        hint = f"{mode} controls: Arrows / WASD     Space / E: pick up, drop, repair     Tab: swap     M: map     P: pause     V: control mode"
+        hint = f"{mode}: Arrows / WASD    Space / E: pick up, drop, repair    Tab: swap    M: map    P: pause    V: control mode"
         self.text(hint, "small", (190, 200, 220), (12, H - BOTTOM_H + 11), shadow=False)
-        # inventory
-        self.text("CARRYING", "smallb", (200, 210, 230), (W - 168, H - BOTTOM_H + 20), "midright", shadow=False)
+        # inventory: three slots rising above the bottom bar, each with the part icon and name
+        slot_w, slot_h, gap = 78, 36, 4
+        x0 = W - 6 - CARRY_MAX * slot_w - (CARRY_MAX - 1) * gap
+        self.text("CARRYING", "smallb", (200, 210, 230), (x0 - 8, H - BOTTOM_H + 20), "midright", shadow=False)
+        nf = self.fonts.get("tiny")
+        if nf is None:
+            nf = self.fonts["tiny"] = load_font(11, bold=True)
         for i in range(CARRY_MAX):
-            bx = W - 160 + i * 50
-            rect = pygame.Rect(bx, H - BOTTOM_H + 3, 44, 34)
-            pygame.draw.rect(scr, (24, 30, 50), rect, border_radius=5)
-            pygame.draw.rect(scr, (80, 120, 170), rect, 1, border_radius=5)
+            rect = pygame.Rect(x0 + i * (slot_w + gap), H - BOTTOM_H + 2, slot_w, slot_h)
+            panel = pygame.Surface(rect.size, pygame.SRCALPHA)
+            pygame.draw.rect(panel, (14, 18, 36, 225), panel.get_rect(), border_radius=6)
+            pygame.draw.rect(panel, (80, 120, 170, 255), panel.get_rect(), 1, border_radius=6)
+            scr.blit(panel, rect)
             if i < len(self.inv):
-                img = self.art.spr[self.inv[i]["part"]]
-                sc = 30 / img.get_height()
-                im = pygame.transform.smoothscale(img, (max(1, int(img.get_width() * sc)), 30))
-                scr.blit(im, im.get_rect(center=rect.center))
+                part = self.inv[i]["part"]
+                img = self.art.spr[part]
+                sc = min(30 / img.get_height(), 30 / img.get_width())
+                im = pygame.transform.smoothscale(img, (max(1, int(img.get_width() * sc)), max(1, int(img.get_height() * sc))))
+                scr.blit(im, im.get_rect(center=(rect.left + 17, rect.centery)))
+                lines = PART_SHORT.get(part, (ship.PART_NAMES[part],))
+                top = rect.centery - (len(lines) - 1) * 6
+                for j, ln in enumerate(lines):
+                    img2 = nf.render(ln, True, (255, 236, 170))
+                    scr.blit(img2, img2.get_rect(midleft=(rect.left + 34, top + j * 12)))
         if self.msg_t > 0 and self.msg and self.state == "play":
             f = self.fonts["mid"]
             img = f.render(self.msg, True, (255, 240, 200))
@@ -1557,8 +1772,8 @@ class Game:
             pygame.draw.rect(surf, (150, 200, 255, 200 if seen else 90), rect, 1, border_radius=3)
             if rid == self.room_id:
                 pygame.draw.rect(surf, (255, 230, 90, 255), rect.inflate(4, 4), 3, border_radius=4)
-            if labels and seen and cell >= 40:
-                self.draw_room_icon(surf, rid, rect)
+            if labels and cell >= 40:
+                self.draw_room_icon(surf, rid, rect, seen)
         scr.blit(surf, (0, 0))
         return rects
 
@@ -1581,9 +1796,9 @@ class Game:
                 return f, lines
         return f, lines
 
-    def draw_room_icon(self, surf, rid, rect):
+    def draw_room_icon(self, surf, rid, rect, seen=True):
         cx, cy = rect.center
-        if ship.STYLES[ship.ROOMS[rid].style]["kind"] == "cryo":
+        if seen and ship.STYLES[ship.ROOMS[rid].style]["kind"] == "cryo":
             pygame.draw.line(surf, (200, 245, 255), (cx - 6, cy), (cx + 6, cy), 2)
             pygame.draw.line(surf, (200, 245, 255), (cx, cy - 6), (cx, cy + 6), 2)
         for sid, s in ship.SYSTEMS.items():
@@ -1599,7 +1814,7 @@ class Game:
             else:
                 col = (120, 255, 150) if fixed else (255, 210, 70)
                 pygame.draw.circle(surf, col, (rect.right - 9, rect.top + 9), 5)
-        if rid == "bridge":
+        if rid == "bridge" and seen:
             pygame.draw.polygon(surf, (255, 255, 255), [(cx, rect.top + 4), (cx - 6, rect.top + 15), (cx + 6, rect.top + 15)])
 
     def draw_minimap(self):
@@ -1663,6 +1878,7 @@ class Game:
             ((255, 150, 60), "small", "Robot broken"),
             ((120, 255, 150), "small", "Robot repaired"),
             ((255, 255, 255), "tri", "Bridge / Hyperspace Helm"),
+            ((60, 80, 120), "dim", "Not yet explored"),
             ((255, 230, 90), "outline", "You are here"),
         ]
         for i, (col, shape, label) in enumerate(legend):
@@ -1673,6 +1889,9 @@ class Game:
                 pygame.draw.polygon(self.screen, col, [(lx + 12, y + 2), (lx + 4, y + 18), (lx + 20, y + 18)])
             elif shape == "outline":
                 pygame.draw.rect(self.screen, col, (lx + 2, y, 22, 20), 3)
+            elif shape == "dim":
+                pygame.draw.rect(self.screen, col, (lx + 2, y, 22, 20), border_radius=3)
+                pygame.draw.rect(self.screen, (150, 200, 255), (lx + 2, y, 22, 20), 1, border_radius=3)
             elif shape == "cross":
                 pygame.draw.line(self.screen, col, (lx + 3, y + 10), (lx + 21, y + 10), 3)
                 pygame.draw.line(self.screen, col, (lx + 12, y + 1), (lx + 12, y + 19), 3)
@@ -1705,6 +1924,7 @@ class Game:
     # ---- title
     def draw_title(self):
         scr = self.screen
+        scr.fill((2, 3, 10))
         if self.art.title:
             img = pygame.transform.smoothscale(self.art.title, (W, int(self.art.title.get_height() * W / self.art.title.get_width())))
             scr.blit(img, (0, (H - img.get_height()) // 2))
@@ -1751,9 +1971,30 @@ class Game:
             self.text("PRESS ENTER TO START", "mid", (140, 255, 190), (panel.centerx, panel.bottom - 26), "center")
         self.text(BRAND, "mid", (255, 230, 170), (W // 2, H - 62), "center")
         self.text(COPYRIGHT, "small", (210, 215, 230), (W // 2, H - 32), "center")
-        if self.scores:
-            best = self.scores[0]
-            self.text(f"Best: {best['name']} {best['score']}", "small", (200, 210, 230), (W - 20, H - 32), "topright")
+        self.draw_title_scores()
+
+    def draw_title_scores(self):
+        panel = pygame.Rect(12, 524, 306, 250)
+        s = pygame.Surface(panel.size, pygame.SRCALPHA)
+        pygame.draw.rect(s, (6, 10, 26, 205), s.get_rect(), border_radius=12)
+        pygame.draw.rect(s, (90, 190, 255, 220), s.get_rect(), 2, border_radius=12)
+        self.screen.blit(s, panel)
+        self.text("TOP 10 HIGH SCORES", "smallb", (255, 220, 120), (panel.centerx, panel.top + 13), "center")
+        pygame.draw.line(self.screen, (60, 110, 170), (panel.left + 16, panel.top + 28), (panel.right - 16, panel.top + 28), 1)
+        if not self.scores:
+            self.text("No scores yet - be the first!", "small", (200, 210, 230), (panel.centerx, panel.top + 110), "center")
+            return
+        for i, sc in enumerate(self.scores[:10]):
+            colx = panel.left + 12 if i < 5 else panel.centerx + 8
+            y = panel.top + 36 + (i % 5) * 40
+            col = (255, 236, 170) if i == 0 else (225, 230, 245)
+            name = str(sc.get("name", "Ace"))
+            name = name[:1].upper() + name[1:]
+            self.text(f"{i + 1:>2}.", "smallb", col, (colx, y), shadow=False)
+            self.text(name[:8], "smallb", col, (colx + 26, y), shadow=False)
+            self.text(str(sc.get("score", 0)), "smallb", col, (colx + 140, y), "topright", shadow=False)
+            if not sc.get("won", True):
+                pass
 
     # ---- victory animation
     def feathered_ship(self, sc):
@@ -1851,9 +2092,13 @@ class Game:
             self.text("Enter: save", "small", (200, 210, 230), (panel.centerx, y + 95), "center")
         else:
             self.text("HIGH SCORES", "mid", (150, 220, 255), (panel.centerx, y + 22), "center")
-            for i, sc in enumerate(self.scores[:5]):
-                self.text(f"{i + 1}.  {sc['name']}", "smallb", (225, 230, 245), (panel.left + 170, y + 54 + i * 24), shadow=False)
-                self.text(str(sc["score"]), "smallb", (225, 230, 245), (panel.right - 170, y + 54 + i * 24), "topright", shadow=False)
+            for i, sc in enumerate(self.scores[:10]):
+                colx = panel.left + 60 if i < 5 else panel.centerx + 30
+                yy = y + 50 + (i % 5) * 24
+                nm = str(sc["name"])
+                nm = nm[:1].upper() + nm[1:]
+                self.text(f"{i + 1:>2}.  {nm}", "smallb", (225, 230, 245), (colx, yy), shadow=False)
+                self.text(str(sc["score"]), "smallb", (225, 230, 245), (colx + 220, yy), "topright", shadow=False)
             self.text("Enter: title screen", "small", (200, 210, 230), (panel.centerx, panel.bottom - 24), "center")
         self.text(BRAND + "    " + COPYRIGHT, "small", (200, 205, 220), (W // 2, H - 30), "center")
 

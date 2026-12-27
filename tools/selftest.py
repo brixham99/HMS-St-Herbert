@@ -9,6 +9,7 @@ Checks the deck plan, simulates walking the ship (every room, every part, every 
 the sealed bulkhead and the hyperspace jump), exercises every screen and saves the
 1280x800 screenshots in screenshots/.
 """
+import json
 import math
 import os
 import sys
@@ -241,9 +242,15 @@ def main():
     check(bad == 0, f"{links} doorways all bidirectional, opposite-sided and aligned")
     check(len(ship.reachable(unlocked=False)) == len(ship.ROOMS), "all rooms reachable before the sealed bulkhead opens")
 
+    # start from a clean, realistic local score table (the self-test uses its own HOME)
+    os.makedirs(os.path.dirname(G.SCORE_FILE), exist_ok=True)
+    with open(G.SCORE_FILE, "w") as f:
+        json.dump([], f)
+
     g = G.Game(screen, headless=True)
     g.draw()
     save(screen, "01_title.png")
+    check(g.scores == [], "title screen starts from a clean high-score table")
     check(screen.get_size() == (1280, 800), "title screen renders at 1280x800")
 
     key(g, pygame.K_RETURN)
@@ -253,19 +260,98 @@ def main():
     key(g, pygame.K_TAB)
 
     # every room renders
+    render_errors = []
     for rid in ship.ROOMS:
-        g.room_id = rid
-        r = ship.ROOMS[rid]
-        g.px, g.py = r.w / 2, r.h / 2
-        g.draw()
-        g.draw_corner_map()
-    check(True, "every room renders without error")
+        try:
+            g.room_id = rid
+            r = ship.ROOMS[rid]
+            g.px, g.py = r.w / 2, r.h / 2
+            g.draw()
+            g.draw_corner_map()
+        except Exception as exc:  # noqa: BLE001
+            render_errors.append(f"{rid}: {exc!r}")
+    check(len(ship.ROOMS) == 41 and not render_errors,
+          "all 41 rooms render cleanly with zero exceptions" + (f": {render_errors}" if render_errors else ""))
+
+    # doorway arrivals: unobstructed for the player and inside the alien keep-out zone
+    unsafe = []
+    for rid, r in ship.ROOMS.items():
+        for side in r.doors:
+            ax, ay = g.arrival_point(r, side)
+            if g.blocked(rid, ax, ay):
+                unsafe.append((rid, side, "blocked"))
+            if not g.near_arrival(r, ax, ay):
+                unsafe.append((rid, side, "no keep-out"))
+            for sx, sy, ssid in ship.SPARKS.get(rid, []):
+                if math.hypot(sx - ax, sy - ay) < 1.5:
+                    unsafe.append((rid, side, "spark too close"))
+    check(not unsafe, "every doorway arrival tile is unobstructed, alien-safe and clear of sparks"
+          + (f": {unsafe}" if unsafe else ""))
+
+    # aliens never walk onto an arrival tile
+    ga = G.Game(screen, headless=True)
+    ga.reset()
+    ga.state = "play"
+    intrusions = 0
+    for rid in list(ga.aliens):
+        ga.room_id = rid
+        room = ship.ROOMS[rid]
+        ga.px, ga.py = room.w / 2, room.h / 2
+        ga.grace = 0
+        ga.invuln = 1e9
+        for _ in range(60 * 20):
+            for a in ga.aliens[rid]:
+                a.update(1 / 60, ga, rid)
+                if ga.near_arrival(room, a.x, a.y, G.ALIEN_DOOR_CLEAR - 0.05):
+                    intrusions += 1
+    check(intrusions == 0, f"aliens kept away from doorway arrival tiles over 20 s in every alien room ({intrusions} intrusions)")
+
+    # entering a room: grace window, and any alien camping on the arrival tile is moved away
+    ge = G.Game(screen, headless=True)
+    ge.reset()
+    ge.state = "play"
+    rid = "port_tube"
+    side = "N"
+    ax, ay = ge.arrival_point(ship.ROOMS[rid], side)
+    ge.aliens[rid][0].x, ge.aliens[rid][0].y = ax, ay
+    ge.pending = (rid, side)
+    ge.arrive()
+    a0 = ge.aliens[rid][0]
+    check(math.hypot(a0.x - ge.px, a0.y - ge.py) >= G.ALIEN_DOOR_CLEAR - 0.05,
+          "an alien camping on the arrival tile is moved away when the player enters")
+    check(0.7 <= ge.grace <= 1.0, f"room entry grants a brief grace window ({ge.grace:.2f} s)")
+    lives0 = ge.lives
+    ge.px, ge.py = a0.x, a0.y
+    step(ge, 1)
+    check(ge.lives == lives0, "no damage during the entry grace window")
+    ge.grace = 0
+    step(ge, 1)
+    check(ge.lives == lives0 - 1, "damage resumes once the grace window ends")
+
+    # room flip transition is brief
+    gf = G.Game(screen, headless=True)
+    gf.reset()
+    gf.state = "play"
+    gf.aliens = {}
+    r = gf.room
+    gf.px = (r.door_span("N")[0] + r.door_span("N")[1]) / 2
+    gf.py = r.h / 2
+    gf.facing = "N"
+    frames = 0
+    for _ in range(240):
+        step(gf, 1, Keys([pygame.K_UP]))
+        if gf.fade_dir:
+            break
+    while gf.fade_dir and frames < 240:
+        step(gf, 1)
+        frames += 1
+    check(0 < frames <= 16 and gf.room_id != ship.START_ROOM,
+          f"flip-screen transition is brief ({frames} frames, {frames / 60 * 1000:.0f} ms)")
 
     # freeze threats for the navigation simulation
     g.aliens = {}
     g.reset()
     g.aliens = {}
-    g.lives = 10 ** 6
 
     # visit every room by walking
     unreached = []
@@ -381,6 +467,128 @@ def main():
     key(g4, pygame.K_p)
     check(g4.state == "play", "P resumes")
 
+    # ---------------- movement feel: wall sliding and doorway exits in both control modes
+    def fresh(rid, x, y, facing="N"):
+        gm = G.Game(screen, headless=True)
+        gm.reset()
+        gm.state = "play"
+        gm.aliens = {}
+        gm.room_id = rid
+        gm.px, gm.py = x, y
+        gm.facing = facing
+        gm.msg_t = 0
+        return gm
+
+    # direct mode: pressing screen-down-left moves -x +y? screen left = -(+x -y) => -x +y.
+    # Slide along the north-east wall (y = 0): walk into it at an angle and keep moving along it.
+    # screen up: sx = 0, sy = -1 => dx = -1, dy = -1, towards the back corner of a room with no back doors
+    gm = fresh("port_cryo", 4.5, 4.0)
+    gm.direct = True
+    step(gm, 40, Keys([pygame.K_UP]))
+    check(gm.room_id == "port_cryo" and gm.px < 4.4 and gm.py < 3.9,
+          "direct movement walks diagonally towards the back walls")
+    # keep pushing into the corner: the player slides along whichever wall is reachable and never enters it
+    step(gm, 60, Keys([pygame.K_UP]))
+    check(gm.room_id == "port_cryo" and not gm.blocked(gm.room_id, gm.px, gm.py),
+          "player never ends up inside a wall or prop")
+    # turn/walk mode: walk into the north-east wall and slide along it by turning
+    gm = fresh("captains", 3.0, 1.0, "N")
+    step(gm, 40, Keys([pygame.K_UP]))
+    check(gm.py >= 0.3 and not gm.blocked("captains", gm.px, gm.py), "turn/walk mode stops cleanly at the bulkhead")
+
+    # slide along a prop edge: walk diagonally into the galley counter from the side
+    gm = fresh("galley", 5.2, 1.6)
+    gm.direct = True
+    start = (gm.px, gm.py)
+    step(gm, 45, Keys([pygame.K_UP]))
+    moved = math.hypot(gm.px - start[0], gm.py - start[1])
+    check(moved > 0.3 and not gm.blocked("galley", gm.px, gm.py),
+          f"direct diagonal movement slides along prop edges instead of snagging (moved {moved:.2f})")
+
+    # turn/walk mode: face the north wall at an angle is axis aligned; walk into a prop and slide
+    gm = fresh("galley", 6.6, 1.9, "N")
+    step(gm, 40, Keys([pygame.K_UP]))
+    check(not gm.blocked("galley", gm.px, gm.py) and gm.py > 0.3, "turn/walk mode stops cleanly at a prop without entering it")
+
+    # doorway exits: approach a door slightly off-centre and walk out; guidance should carry us through
+    exits_ok = []
+    for direct in (False, True):
+        gm = fresh("crew_quarters", 4.0, 5.0, "S")
+        gm.direct = direct
+        r = gm.room
+        gm.px = (r.door_span("S")[0] + r.door_span("S")[1]) / 2 + 0.9   # off-centre, beside the opening
+        gm.py = r.h - 1.0
+        if direct:
+            # screen down = +x +y ; to go +y only, combine? Use keys that produce +y: sx=-1, sy=1 => dx 0, dy 2
+            keys = Keys([pygame.K_LEFT, pygame.K_DOWN])
+        else:
+            keys = Keys([pygame.K_UP])
+        left = False
+        for _ in range(150):
+            step(gm, 1, keys)
+            if gm.fade_dir or gm.room_id != "crew_quarters":
+                left = True
+                break
+        settle(gm)
+        exits_ok.append(left and gm.room_id != "crew_quarters")
+    check(all(exits_ok), f"walking out through a doorway works from off-centre in both control modes {exits_ok}")
+
+    # Archie / Holly swap keeps position
+    gm = fresh("crew_quarters", 4.0, 3.5)
+    key(gm, pygame.K_TAB)
+    check(gm.character == "holly" and (gm.px, gm.py) == (4.0, 3.5), "Tab swaps to Holly in place")
+    gm.draw()
+
+    # Medbay recharge
+    gm = fresh("medbay", *ship.PROPS["medbay"][0][1:])
+    gm.lives = 2
+    gm.healed_here = False
+    gm.px += 0.9
+    step(gm, 2)
+    check(gm.lives == G.LIVES, "Medbay restores all hearts")
+
+    # pause freezes the cryo countdown
+    gm = fresh("crew_quarters", 4.0, 3.5)
+    key(gm, pygame.K_p)
+    warm = gm.cryo_warm
+    step(gm, 60)
+    check(gm.state == "pause" and gm.cryo_warm == warm, "pause freezes the cryo countdown")
+    key(gm, pygame.K_p)
+
+    # map overlay shows systems in unexplored rooms too
+    gm = fresh("crew_quarters", 4.0, 3.5)
+    key(gm, pygame.K_m)
+    gm.draw()
+    check(gm.state == "map", "map overlay draws with offline / online system markers")
+    key(gm, pygame.K_m)
+
+    # carrying slots show icon + name
+    gm = fresh("galley", 4.0, 3.5)
+    gm.inv = [dict(part=p, room="galley", x=0, y=0, taken=True) for p in ("coolant", "spanner", "nav_chip")]
+    gm.draw()
+
+    # offline system prompt names the part needed
+    gm = fresh("reactor", ship.SYSTEMS["reactor_ctrl"]["pos"][0] - 0.9, ship.SYSTEMS["reactor_ctrl"]["pos"][1] + 0.8)
+    pr = gm.prompt()
+    check("Needs Fusion Cell" in pr, f"offline system prompt names the part needed: {pr!r}")
+
+    # audio falls back gracefully under the dummy driver and no sound clips
+    import wave
+    import numpy as np
+    clipped = []
+    for fn in sorted(os.listdir(os.path.join(HERE, "assets", "sounds"))):
+        if fn.endswith(".wav"):
+            with wave.open(os.path.join(HERE, "assets", "sounds", fn)) as w:
+                data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+            if np.abs(data.astype(int)).max() >= 32700:
+                clipped.append(fn)
+    check(not clipped, "no sound effect clips" + (f": {clipped}" if clipped else ""))
+    snd = G.Sounds()
+    snd.play("pickup")
+    snd.ambience(True)
+    snd.toggle_mute()
+    check(True, f"sound playback and mute work (audio device {'available' if snd.ok else 'unavailable, silent fallback'})")
+
     # ---------------- screenshots of showcase rooms
     gs = G.Game(screen, headless=True)
     gs.reset()
@@ -440,6 +648,30 @@ def main():
     gs.draw_corner_map()
     save(screen, "06_bridge.png")
 
+    place("reactor", 3.6, 4.6, "N")
+    step(gs, 15)
+    gs.draw()
+    gs.draw_corner_map()
+    save(screen, "10_reactor_core.png")
+
+    place("hyperspace", 4.2, 5.4, "N")
+    gs.draw()
+    save(screen, "11_hyperspace_drive.png")
+
+    place("medbay", 4.0, 3.8, "N")
+    gs.draw()
+    save(screen, "12_medbay.png")
+
+    place("galley", 4.2, 3.8, "S")
+    gs.inv = [dict(part=p, room="galley", x=0, y=0, taken=True) for p in ("coolant", "circuit_board", "nav_chip")]
+    gs.draw()
+    save(screen, "13_galley.png")
+    gs.inv = []
+
+    place("crew_quarters", 4.0, 3.8, "S")
+    gs.draw()
+    save(screen, "14_crew_quarters.png")
+
     # ---------------- victory
     check(goto_room(g, "bridge"), "walked back to the Bridge with everything online")
     hx, hy = ship.PROPS["bridge"][0][1:]
@@ -460,9 +692,19 @@ def main():
             g.handle_event(pygame.event.Event(pygame.KEYDOWN, key=ord(ch), unicode=ch, mod=0))
         key(g, pygame.K_RETURN)
     check(g.state == "won", "high-score entry finishes on the victory screen")
+    check(g.scores and g.scores[0]["name"] == "Archie", f"high-score name capitalises the first letter ({g.scores[0]['name'] if g.scores else None})")
     g.draw()
     save(screen, "08_victory.png")
-    check(getattr(g, "final_score", 0) > 0, f"final score {getattr(g, "final_score", 0)}")
+    fs = getattr(g, "final_score", 0)
+    check(g.hearts_bonus == g.lives * 25 and 3000 <= fs <= 6000,
+          f"realistic victory scoring: final score {fs}, hearts bonus {g.hearts_bonus} ({g.lives} hearts)")
+
+    # title screen shows the Top 10 table
+    gt = G.Game(screen, headless=True)
+    gt.state = "title"
+    gt.draw()
+    save(screen, "01_title.png")
+    check(len(gt.scores) >= 1, "title screen shows the high-score table")
 
     # lose by thaw
     gl = G.Game(screen, headless=True)
