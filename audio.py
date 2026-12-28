@@ -205,12 +205,11 @@ class Sounds:
                     self.s[f[:-4]] = pygame.mixer.Sound(os.path.join(SOUND_DIR, f))
             theme = os.path.join(SOUND_DIR, "theme.ogg")
             if os.path.exists(theme):
-                # new warm stereo soundtrack replaces the old beepy title loop and the
-                # gameplay engine drone; falls back to the old WAVs if it is missing
+                # new warm stereo soundtrack plays on the title screen only (gameplay
+                # uses the subtle engine drone plus room/creature SFX)
                 try:
                     music = pygame.mixer.Sound(theme)
                     self.s["title_theme"] = music
-                    self.s["ambience"] = music
                     self.theme_loaded = True
                 except Exception:
                     self.theme_loaded = False
@@ -236,8 +235,8 @@ class Sounds:
             return
         self.amb_chan.stop()
         if on and self.amb_on and not self.muted and name in self.s:
-            if self.theme_loaded and name in ("ambience", "title_theme"):
-                self.s[name].set_volume(0.5 if name == "ambience" else 0.6)
+            if self.theme_loaded and name == "title_theme":
+                self.s[name].set_volume(0.6)
             else:
                 self.s[name].set_volume(0.35 if name == "ambience" else 0.5)
             self.amb_chan.play(self.s[name], loops=-1)

@@ -611,8 +611,9 @@ def audio_tests(screen):
     g = G.Game(screen, headless=True)
     snd = g.snd
     if snd.ok:
-        check(snd.theme_loaded and snd.s["title_theme"].get_length() > 30,
-              f"soundtrack loads as the title and gameplay music ({snd.s['title_theme'].get_length():.1f} s loop)")
+        check(snd.theme_loaded and snd.s["title_theme"].get_length() > 30
+              and snd.s["ambience"] is not snd.s["title_theme"],
+              f"soundtrack loads on title screen only ({snd.s['title_theme'].get_length():.1f} s loop), off during gameplay")
         check(pygame.mixer.get_init()[2] == 2, "mixer runs in stereo for the soundtrack")
     else:
         check(True, "audio device unavailable: soundtrack load skipped (silent fallback)")
