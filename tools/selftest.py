@@ -2142,6 +2142,105 @@ def royal_tests(screen):
             errors.append((rid, repr(exc)))
     check(not errors, "decorated rooms render cleanly" + (f": {errors}" if errors else ""))
 
+    # ---------------- Royal Space Force crest
+    crest_ok = False
+    try:
+        crest = pygame.image.load(royal.CREST_PATH)
+        crest_ok = (royal.CREST_PATH.endswith(".png") and crest.get_width() > 0
+                    and crest.get_height() > crest.get_width() and crest.get_flags() & pygame.SRCALPHA
+                    and crest.get_at((0, 0))[3] == 0)
+    except Exception as exc:  # noqa: BLE001
+        print("      crest load error:", exc)
+    check(bool(crest_ok), "Royal Space Force crest PNG asset loads with a transparent background")
+    crid, cside, ccentre = royal.CREST
+    check(crid in ship.ROOMS and cside in ("N", "W"),
+          f"RSF crest hangs on a back wall facing the camera in "
+          f"{ship.ROOMS[crid].name if crid in ship.ROOMS else crid}")
+    mine = [d for d in royal.decorations(crid) if d["kind"] == "rsf_crest"]
+    clash = []
+    for d in mine:
+        for o in royal.decorations(crid):
+            if o["kind"] == "rsf_crest" or o["side"] != d["side"]:
+                continue
+            if d["span"][0] < o["span"][1] + 0.1 and d["span"][1] > o["span"][0] - 0.1:
+                clash.append(o["kind"])
+    check(len(mine) == 1 and not clash,
+          "RSF crest is mounted once and does not overlap the other wall decorations"
+          + (f" (overlaps {clash})" if clash else ""))
+    # props standing against the crest's wall must not hide it
+    hidden = []
+    for kind, px_, py_ in ship.PROPS.get(crid, []):
+        along, depth = (px_, py_) if cside == "N" else (py_, px_)
+        if depth < 1.0 and mine and mine[0]["span"][0] - 0.4 < along < mine[0]["span"][1] + 0.4:
+            hidden.append(kind)
+    check(not hidden, "no prop stands in front of the RSF crest" + (f": {hidden}" if hidden else ""))
+
+    # The crest is drawn in its room: compare the wall with and without it.
+    import numpy as np
+
+    g = G.Game(screen, headless=True)
+    g.reset()
+    g.state = "play"
+    g.msg_t = 0
+    room = ship.ROOMS[crid]
+    g.room_id = crid
+    g.px, g.py = room.w / 2, room.h / 2
+    g.visited.add(crid)
+    g.room_cache.clear()
+    g.draw()
+    with_crest = pygame.surfarray.array3d(screen).astype(int)
+    saved_crest = royal.CREST
+    try:
+        royal.CREST = ("", "", 0.0)
+        royal._cache.pop("crest", None)
+        g.room_cache.clear()
+        g.draw()
+        without = pygame.surfarray.array3d(screen).astype(int)
+    finally:
+        royal.CREST = saved_crest
+    diff = np.abs(with_crest - without).sum(axis=2) > 30
+    changed = int(diff.sum())
+    check(changed > 1500, f"the RSF crest is drawn on the wall of {room.name} ({changed} pixels changed)")
+    if changed:
+        v = G.View(room)
+        top = royal.CREST_TOP
+        _, ctiles, cth = royal.crest_texture()
+        left = royal.screen_left(cside, ccentre, ctiles)
+        ox, oy = v.p(left, 0, top) if cside == "N" else v.p(0, left, top)
+        slope = 0.5 if cside == "N" else -0.5
+        wpx = ctiles * royal.PX_PER_TILE
+        xs, ys = np.nonzero(diff)
+        # every changed pixel lies within the crest's projected rectangle on the wall
+        dx = xs + 0.5 - ox
+        dy = ys + 0.5 - oy - slope * dx
+        inside = (dx >= -3) & (dx <= wpx + 3) & (dy >= -3) & (dy <= cth + 3)
+        check(bool(inside.all()), "the crest pixels land inside its patch of back wall")
+
+    # Flat on the bulkhead: doorways and interactions in its room still work.
+    blocked = []
+    for side in room.doors:
+        a, b = room.door_span(side)
+        for i in range(7):
+            along = a + 0.3 + (b - a - 0.6) * i / 6
+            for depth in (0.45, 0.7):
+                if side == "N":
+                    x, y = along, depth
+                elif side == "S":
+                    x, y = along, room.h - depth
+                elif side == "W":
+                    x, y = depth, along
+                else:
+                    x, y = room.w - depth, along
+                if g.blocked(crid, x, y):
+                    blocked.append((side, round(x, 2), round(y, 2)))
+    check(not blocked, f"doorway lanes in {room.name} are still clear with the RSF crest"
+          + (f": {blocked}" if blocked else ""))
+    part = next((p for p in g.parts if p["room"] == crid and not p.get("taken")), None)
+    if part is not None:
+        g.room_id = crid
+        g.px, g.py = part["x"] + 0.5, part["y"] + 0.3
+        check(g.near_part() is not None, f"the part in {room.name} can still be picked up with the RSF crest")
+
 
 
     print()
