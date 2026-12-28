@@ -1427,6 +1427,190 @@ def main():
 
     floor_tests(screen)
 
+    tubing_tests(screen)
+
+def tubing_tests(screen):
+    """Ribbed white docking tunnel behind the back-wall blast doors (N / W): hidden while a
+    door is shut, revealed in the gap as the leaves part. The near-side front doors (S / E)
+    never show tubing, and they are drawn in front of the player."""
+    import ast
+    import time
+    import numpy as np
+    import doors as D
+
+    tree = ast.parse(open(os.path.join(HERE, "doors.py")).read())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    check(imported <= {"math", "os", "numpy", "pygame", "__future__"} and "PIL" not in sys.modules,
+          "door and tubing rendering uses only pygame and numpy (no Pillow)")
+
+    def scene(side, amount, tubing=True, locked=False):
+        g = G.Game(screen, headless=True)
+        g.state = "play"
+        g.reset()
+        g.room_id = "crew_quarters"
+        g.reset_doors()
+        room = g.room
+        a, b = room.door_span(side)
+        mid = (a + b) / 2
+        # stand clear of the doorway so the player does not cover the opening
+        if side == "W":
+            g.px, g.py = 2.6, mid + 1.7
+        elif side == "E":
+            g.px, g.py = room.w - 2.6, mid - 1.7
+        elif side == "N":
+            g.px, g.py = mid - 1.7, 2.6
+        else:
+            g.px, g.py = mid + 1.7, room.h - 2.6
+        if locked:
+            room.locked[side] = True
+        g.doors_state[side]["amount"] = amount
+        real = D.draw_tube
+        if not tubing:
+            D.draw_tube = lambda *a, **k: False
+        try:
+            g.draw()
+        finally:
+            D.draw_tube = real
+            if locked:
+                room.locked.pop(side, None)
+        return pygame.surfarray.array3d(screen).astype(np.int16).copy()
+
+    check(D.gap_span(0.0) is None and D.draw_tube(screen, None, None, "W", 0.0) is False,
+          "ribbed tubing is not drawn at all while a door is closed (amount 0)")
+
+    for side in ("W", "N"):
+        closed_on = scene(side, 0.0)
+        closed_off = scene(side, 0.0, tubing=False)
+        diff_closed = int((np.abs(closed_on - closed_off).sum(axis=2) > 0).sum())
+        check(diff_closed == 0,
+              f"back-wall {side} door closed: tubing hidden behind the shut leaves ({diff_closed} pixels differ)")
+
+        opened = scene(side, 1.0)
+        opened_off = scene(side, 1.0, tubing=False)
+        changed = np.abs(opened - opened_off).sum(axis=2) > 12
+        n_changed = int(changed.sum())
+        lum_on = opened.mean(axis=2)
+        lum_off = opened_off.mean(axis=2)
+        gain = float((lum_on - lum_off)[changed].mean()) if n_changed else 0.0
+        check(n_changed > 6000 and gain > 25,
+              f"back-wall {side} door open: ribbed tubing visible in the doorway "
+              f"({n_changed} pixels, {gain:.0f} brighter than the empty opening)")
+        vals = lum_on[changed]
+        rib_bright = float((vals > 140).mean()) if n_changed else 0.0
+        check(n_changed > 0 and float(vals.std()) > 25.0 and rib_bright > 0.25,
+              f"back-wall {side} door open: off-white ribs with shadowed grooves "
+              f"(std {float(vals.std()) if n_changed else 0:.0f}, {rib_bright * 100:.0f}% bright rib pixels)")
+
+        half = scene(side, 0.5)
+        half_off = scene(side, 0.5, tubing=False)
+        half_changed = int((np.abs(half - half_off).sum(axis=2) > 12).sum())
+        ratio = half_changed / max(1, n_changed)
+        check(0.2 < ratio < 0.8,
+              f"back-wall {side} door half open: tubing only in the gap between the parting leaves "
+              f"({ratio * 100:.0f}% of the fully open area)")
+
+    # near-side front doors never show the ribbed tubing, closed, opening or open
+    for side in ("S", "E"):
+        for amount, state in ((0.0, "closed"), (0.5, "half open"), (1.0, "open")):
+            on = scene(side, amount)
+            off = scene(side, amount, tubing=False)
+            diff = int((np.abs(on - off).sum(axis=2) > 0).sum())
+            check(diff == 0, f"front-edge {side} door {state}: no ribbed tubing ({diff} pixels differ)")
+        # and draw_door never asks for a tube on a near-side door
+        calls = []
+        real_tube = D.draw_tube
+        D.draw_tube = lambda *a, **k: calls.append(a[3] if len(a) > 3 else k.get("side")) or False
+        try:
+            scene(side, 1.0)
+        finally:
+            D.draw_tube = real_tube
+        check(side not in calls, f"front-edge {side} door open: tubing is never drawn for near-side doors")
+
+    # translucent near-side doors are drawn after (in front of) the player
+    def behind(side, front=True, player=True):
+        g = G.Game(screen, headless=True)
+        g.state = "play"
+        g.reset()
+        g.room_id = "crew_quarters"
+        g.reset_doors()
+        room = g.room
+        a, b = room.door_span(side)
+        mid = (a + b) / 2
+        if side == "S":
+            g.px, g.py = mid, room.h - 0.5
+        else:
+            g.px, g.py = room.w - 0.5, mid
+        for st in g.doors_state.values():
+            st["amount"] = 0.0
+        real_door, real_player = g.draw_blast_door, g.draw_player
+        if not front:
+            g.draw_blast_door = lambda v, r, sd: None if sd in ("S", "E") else real_door(v, r, sd)
+        if not player:
+            g.draw_player = lambda v: None
+        try:
+            g.draw()
+        finally:
+            g.draw_blast_door, g.draw_player = real_door, real_player
+        return pygame.surfarray.array3d(screen).astype(np.int16).copy()
+
+    for side in ("S", "E"):
+        no_door_player = behind(side, front=False, player=True)
+        no_door_empty = behind(side, front=False, player=False)
+        with_door_player = behind(side, front=True, player=True)
+        with_door_empty = behind(side, front=True, player=False)
+        pmask = np.abs(no_door_player - no_door_empty).sum(axis=2) > 0
+        ys = np.nonzero(pmask)[1]
+        y0, y1 = int(ys.min()), int(ys.max())
+        band = np.zeros_like(pmask)
+        band[:, int(y0 + 0.30 * (y1 - y0)):int(y0 + 0.65 * (y1 - y0))] = True
+        torso = pmask & band
+        n_torso = int(torso.sum())
+        overlaid = int((torso & (np.abs(with_door_player - no_door_player).sum(axis=2) > 6)).sum())
+        shows_through = int((torso & (np.abs(with_door_player - with_door_empty).sum(axis=2) > 6)).sum())
+        check(n_torso > 500 and overlaid >= 0.9 * n_torso,
+              f"front-edge {side} door closed: translucent door is drawn over the player standing "
+              f"behind it ({overlaid} of {n_torso} torso pixels tinted by the door)")
+        check(n_torso > 500 and shows_through >= 0.8 * n_torso,
+              f"front-edge {side} door closed: player still visible through the translucent door "
+              f"({shows_through} of {n_torso} torso pixels differ from the empty door)")
+
+    locked_on = scene("W", 0.0, locked=True)
+    locked_off = scene("W", 0.0, tubing=False, locked=True)
+    check(int((np.abs(locked_on - locked_off).sum(axis=2) > 0).sum()) == 0,
+          "sealed bulkhead stays shut and shows no tubing")
+
+    # cached: built once per wall orientation, then just blitted
+    D.tube(1)
+    D.tube(-1)
+    g = G.Game(screen, headless=True)
+    g.state = "play"
+    g.reset()
+    g.room_id = "crew_quarters"
+    g.reset_doors()
+    for st in g.doors_state.values():
+        st["amount"] = 1.0
+    n = 30
+    t0 = time.perf_counter()
+    for _ in range(n):
+        g.draw()
+    dt_on = (time.perf_counter() - t0) / n
+    real = D.draw_tube
+    D.draw_tube = lambda *a, **k: False
+    t0 = time.perf_counter()
+    for _ in range(n):
+        g.draw()
+    dt_off = (time.perf_counter() - t0) / n
+    D.draw_tube = real
+    print(f"      frame draw with every door open: {dt_on * 1000:.1f} ms with tubing, "
+          f"{dt_off * 1000:.1f} ms without (this box)")
+    check(dt_on < 0.05, f"frame draw stays fast with the cached tubing ({dt_on * 1000:.1f} ms)")
+
+
     print()
     print(f"{len(PASSES)} passed, {len(FAILS)} failed")
     return 1 if FAILS else 0

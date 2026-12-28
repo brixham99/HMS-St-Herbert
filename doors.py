@@ -470,6 +470,10 @@ def draw_door(dst, v, room, side, amount, locked, label="6C", shade_k=1.0, reces
     if recess:
         s, (ox, oy) = pc["D"]
         _blit(dst, s, (ax + ox, ay + oy), leaf_a)
+    if amount > 0.0 and not locked and not near:
+        # ribbed white docking tunnel behind the back-wall doors (N / W), only in the gap
+        # between the leaves; the near-side front doors (S / E) never show tubing
+        draw_tube(dst, v, room, side, amount, 1.0, clip)
     slide = amount * (TILE_W / 2 + 6)      # each leaf slides outward into its jamb
     if amount <= 0.0:
         if near:
@@ -501,3 +505,175 @@ def draw_door(dst, v, room, side, amount, locked, label="6C", shade_k=1.0, reces
             _blit(dst, s, (ax + ox + dx, ay + oy + dy), leaf_a)
     s, (ox, oy) = pc["F"]
     _blit(dst, s, (ax + ox, ay + oy), frame_a)
+
+
+# ----------------------------------------------------------------------------------------------
+# Ribbed white docking-tunnel bellows, seen through a doorway only while its blast doors are open.
+#
+# The tunnel is a short octagonal concertina tube running straight out through the doorway, away
+# from the camera. Each screen pixel of the doorway is traced along the isometric view ray
+# (which drops one tile across and one tile back, and 56 px down, per tile of depth) until it
+# meets the tube's floor, its camera-facing side wall, the chamfered lower corners, or the dark
+# far end. The bellows are corrugated along their length, so the ribs read as padded rings with
+# shadowed grooves between them, fading into shadow with depth. Built once per wall orientation
+# and cached; drawing it is one blit (plus a gap mask while the leaves are still parting).
+
+TUBE_LEN = 1.7            # tunnel length in tiles
+TUBE_RIBS = 5.0           # rib rings along the tunnel
+TUBE_AMP = 0.07           # corrugation depth, tiles
+TUBE_CUT = 0.30           # octagonal corner chamfer, tiles
+TUBE_SS = 3               # supersampling
+TUBE_STEPS = 220
+NEAR_TUBE_ALPHA = 225     # front-edge tunnels stay slightly see-through, like their doors
+
+_tube_cache = {}
+
+
+def tube(orient, shade_k=1.0):
+    """Cached ribbed tunnel interior for a doorway, as (surface, offset from the anchor)."""
+    key = (orient, round(shade_k, 3))
+    if key in _tube_cache:
+        return _tube_cache[key]
+    OW_T = TILE_W / 56.0
+    HT = DOOR_H / 56.0
+    ss = TUBE_SS
+    corners = [(orient * u, 0.5 * u - z) for u in (0, TILE_W) for z in (0, DOOR_H)]
+    minx = math.floor(min(c[0] for c in corners)) - 1
+    maxx = math.ceil(max(c[0] for c in corners)) + 1
+    miny = math.floor(min(c[1] for c in corners)) - 1
+    maxy = math.ceil(max(c[1] for c in corners)) + 1
+    w, h = (maxx - minx) * ss, (maxy - miny) * ss
+    ox = np.arange(w, dtype=np.float32)[:, None] / ss + minx + 0.5 / ss
+    oy = np.arange(h, dtype=np.float32)[None, :] / ss + miny + 0.5 / ss
+    upx = orient * ox
+    zpx = 0.5 * orient * ox - oy
+    inside = (upx >= 0) & (upx <= TILE_W) & (zpx >= 0) & (zpx <= DOOR_H)
+    shape = np.broadcast(ox, oy).shape
+    U = np.broadcast_to(upx / 56.0, shape).astype(np.float32)
+    Z = np.broadcast_to(zpx / 56.0, shape).astype(np.float32)
+
+    L = TUBE_LEN
+    amp = TUBE_AMP
+
+    def margins(s, uu, zz):
+        bump = amp * (0.5 - 0.5 * np.cos(2 * np.pi * TUBE_RIBS * s / L))
+        c = TUBE_CUT + bump * 0.5
+        return np.stack([
+            uu - bump,                                   # camera-facing side wall
+            (OW_T - bump) - uu,                          # far side wall
+            zz - bump,                                   # floor
+            (HT - bump) - zz,                            # ceiling
+            (uu + zz - c) * 0.7071,                      # lower camera-side chamfer
+            ((OW_T - uu) + zz - c) * 0.7071,             # lower far-side chamfer
+        ])
+
+    hit_s = np.full(shape, L, np.float32)
+    found = np.zeros(shape, bool)
+    prev_in = None
+    prev_s = 0.0
+    for s in np.linspace(0.0, L, TUBE_STEPS):
+        m = margins(s, U - s, Z - s).min(axis=0)
+        cur_in = m >= 0
+        if prev_in is not None:
+            exited = prev_in & (~cur_in) & (~found)
+            if exited.any():
+                # linear interpolation between the two samples for a smooth hit
+                denom = np.where(exited, prev_m - m, 1.0)
+                frac = np.clip(np.where(exited, prev_m, 0.0) / np.where(np.abs(denom) < 1e-6, 1e-6, denom), 0, 1)
+                hit_s = np.where(exited, prev_s + (s - prev_s) * frac, hit_s)
+                found |= exited
+        prev_in, prev_m, prev_s = cur_in, m, s
+
+    s = hit_s
+    md = margins(s, U - s, Z - s)
+    kind = np.argmin(md, axis=0)
+    phase = 2 * np.pi * TUBE_RIBS * s / L
+    crest = 0.5 - 0.5 * np.cos(phase)            # 1 on the crown of a rib, 0 in the groove
+    slope = np.sin(phase)                        # rising toward the next crown
+    fade = 1.0 - 0.52 * (s / L) ** 1.15
+    lum = (150 + 105 * crest ** 0.8) * fade
+    # padded roundness: grooves sink into shadow, crowns catch the light
+    lum = lum * (0.94 + 0.07 * slope)
+    zz = Z - s
+    uu = U - s
+    side_k = 0.90 + 0.12 * np.clip(zz / HT, 0, 1)          # side wall brighter toward its top
+    far_k = 0.80
+    floor_k = 0.86 + 0.10 * np.clip(uu / OW_T, 0, 1)       # floor a touch darker, lit toward the far side
+    ceil_k = 1.04
+    cham_k = 0.86
+    k = np.select([kind == 0, kind == 1, kind == 2, kind == 3, kind == 4, kind == 5],
+                  [side_k, far_k, floor_k, ceil_k, cham_k, cham_k * 0.92])
+    lum = lum * k
+    # soft shadow where the side wall meets the floor / chamfer
+    ivory = np.array([1.0, 0.982, 0.945], np.float32)
+    col = lum[..., None] * ivory
+    far = ~found
+    # dark far end with a faint cool rim, so the tunnel reads as receding into shadow
+    far_col = np.array([11, 14, 25], np.float32)
+    col = np.where(far[..., None], far_col, col)
+    # contact shadow just before the far end
+    edge = np.clip((s / L - 0.86) / 0.14, 0, 1) * (~far)
+    col *= (1 - 0.30 * edge)[..., None]
+    # shadow line where the tunnel meets the doorway reveal (nearest edge)
+    rim = np.clip(1.0 - s / 0.06, 0, 1) * (~far)
+    col *= (1 - 0.35 * rim)[..., None]
+    col *= shade_k
+    col = np.clip(col, 0, 255)
+
+    surf = pygame.Surface((w, h), pygame.SRCALPHA, 32)
+    pygame.surfarray.blit_array(surf, col.astype(np.uint8))
+    pygame.surfarray.pixels_alpha(surf)[:] = np.where(inside, 255, 0).astype(np.uint8)
+    surf = pygame.transform.smoothscale(surf, (maxx - minx, maxy - miny))
+    _tube_cache[key] = (surf, (minx, miny))
+    return _tube_cache[key]
+
+
+def gap_span(amount):
+    """Along-wall extent (screen px from the left edge of the opening) of the gap between
+    the parting leaves. None when the door is shut."""
+    if amount <= 0.0:
+        return None
+    slide = amount * (TILE_W / 2 + 6)
+    g0 = max(0.0, TILE_W / 2 - slide + 1.0)
+    g1 = min(float(TILE_W), TILE_W / 2 + slide - 1.0)
+    if g1 - g0 < 0.75:
+        return None
+    return g0, g1
+
+
+def draw_tube(dst, v, room, side, amount, shade_k=1.0, clip=None):
+    """Draw the ribbed tunnel inside the doorway, only in the gap between the parted leaves.
+    Nothing is drawn while the door is closed."""
+    gap = gap_span(amount)
+    if gap is None:
+        return False
+    orient = orient_of(side)
+    s, (ox, oy) = tube(orient, shade_k)
+    ax, ay = anchor(v, room, side)
+    near = side in ("S", "E")
+    g0, g1 = gap
+    full = g0 <= 0.0 and g1 >= TILE_W
+    if full and clip is not None and not near:
+        dst.blit(s, (ax + ox, ay + oy))
+        return True
+    # limit to the gap between the leaves (and the doorway opening)
+    if clip is not None:
+        rect, mask = clip
+    else:
+        rect = pygame.Rect(ax + ox, ay + oy, s.get_width(), s.get_height())
+        mask = None
+    layer = pygame.Surface(rect.size, pygame.SRCALPHA)
+    layer.blit(s, (ax + ox - rect.x, ay + oy - rect.y))
+    if not full:
+        gm = pygame.Surface(rect.size, pygame.SRCALPHA)
+        pts = []
+        for u, z in ((g0, DOOR_H + 1), (g1, DOOR_H + 1), (g1, -3), (g0, -3)):
+            pts.append((ax + orient * u - rect.x, ay + 0.5 * u - z - rect.y))
+        pygame.draw.polygon(gm, (255, 255, 255, 255), pts)
+        layer.blit(gm, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+    if mask is not None:
+        layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+    if near:
+        layer.set_alpha(NEAR_TUBE_ALPHA)
+    dst.blit(layer, rect.topleft)
+    return True

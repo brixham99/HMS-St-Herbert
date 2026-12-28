@@ -1690,14 +1690,16 @@ class Game:
         items.sort(key=lambda it: it[0])
         for _, fn in items:
             fn()
-        # front-wall blast doors sit on the near edges; drawn after props but before the
-        # player so an approaching character is never hidden behind them
         blink_player = blink
+        if not blink_player:
+            self.draw_player(v)
+        # front-wall blast doors sit on the near edges; drawn after the props and the
+        # player so the character is seen through the translucent near-side doors, like
+        # foreground walls in an isometric view. Effects, popups, prompts, the HUD and
+        # the room fade are all drawn after these doors and stay on top of them.
         for side in room.doors:
             if side in ("S", "E"):
                 self.draw_blast_door(v, room, side)
-        if not blink_player:
-            self.draw_player(v)
         for fx in self.effects:
             if fx["room"] == rid:
                 self.draw_effect(v, fx)
