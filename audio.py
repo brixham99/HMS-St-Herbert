@@ -68,6 +68,52 @@ def seq(notes, step, kind="square", vol=0.4, gap=0.0):
     return np.concatenate(chunks)
 
 
+def _band(w, lo_k, hi_k):
+    """Crude band-pass: signal low-passed with a lo_k window minus low-passed with a hi_k window."""
+    lp_lo = np.convolve(w, np.ones(lo_k) / lo_k, mode="same")
+    lp_hi = np.convolve(w, np.ones(hi_k) / hi_k, mode="same")
+    return lp_lo - lp_hi
+
+
+def door_whoosh(opening=True):
+    """Pneumatic sci-fi blast door: latch click, filtered air sweep, settling clunk.
+    Opening is airy and rising; closing is deeper and ends with a heavier latch."""
+    dur = 0.62 if opening else 0.7
+    n = int(RATE * dur)
+    t = np.arange(n) / RATE
+    raw = _rng.uniform(-1, 1, n)
+    out = np.zeros(n)
+    chunks = 24
+    for i in range(chunks):
+        a = int(n * i / chunks)
+        b = min(n, int(n * (i + 1) / chunks))
+        f = i / (chunks - 1)
+        if opening:
+            k_lo = int(round(14 - 11 * f))
+            k_hi = int(round(60 - 30 * f))
+        else:
+            k_lo = int(round(5 + 16 * f))
+            k_hi = int(round(30 + 50 * f))
+        lo = max(0, a - 60)
+        hi = min(n, b + 60)
+        filt = _band(raw[lo:hi], max(2, k_lo), max(3, k_hi))
+        out[a:b] = filt[a - lo:a - lo + (b - a)]
+    env = np.sin(np.pi * np.clip(t / dur, 0, 1)) ** (1.2 if opening else 1.0)
+    env *= np.where(t < 0.04, t / 0.04, 1.0)
+    air = out * env
+    if opening:
+        hyd = tone(140, dur, "sine", 0.16, sweep=320) * env
+    else:
+        hyd = tone(260, dur, "sine", 0.18, sweep=90) * env
+    click = np.zeros(n)
+    c = mix(noise(0.025, 0.7, low=6000), tone(1800 if opening else 1400, 0.025, "square", 0.25))
+    click[:len(c)] += c
+    end = int(RATE * (dur - 0.09))
+    k = mix(noise(0.07, 0.55, low=1200), tone(110 if opening else 80, 0.08, "tri", 0.5, sweep=60))
+    click[end:end + len(k)] += k[:n - end]
+    return air * 1.2 + hyd + click * (0.55 if opening else 0.75)
+
+
 def build():
     s = {}
     s["step"] = mix(noise(0.07, 0.35, low=1800), tone(140, 0.06, "tri", 0.25))
@@ -75,6 +121,8 @@ def build():
     hiss = noise(0.55, 0.5, low=3000)
     hiss *= np.concatenate([np.linspace(0.2, 1, len(hiss) // 3), np.linspace(1, 0, len(hiss) - len(hiss) // 3)])
     s["door"] = mix(hiss, tone(300, 0.5, "sine", 0.15, sweep=90))
+    s["door_open"] = door_whoosh(True)
+    s["door_close"] = door_whoosh(False)
     s["pickup"] = seq([880, 1175, 1568], 0.07, "square", 0.3)
     s["drop"] = seq([784, 587], 0.08, "tri", 0.35)
     s["repair_robot"] = np.concatenate([seq([523, 659, 784, 1046], 0.09, "square", 0.3), tone(1318, 0.3, "square", 0.3)])
@@ -137,14 +185,41 @@ class Sounds:
         self.muted = False
         self.amb_on = True
         self.s = {}
+        self.theme_loaded = False
+        self.rooms = None
         try:
             if not pygame.mixer.get_init():
-                pygame.mixer.init(RATE, -16, 1, 512)
+                pygame.mixer.init(RATE, -16, 2, 512)
+            elif pygame.mixer.get_init()[2] == 1:
+                # stereo output for the stereo theme music (mono effects play on both sides)
+                pygame.mixer.quit()
+                pygame.mixer.init(RATE, -16, 2, 512)
             write_all()
+            try:
+                import roomsfx
+                roomsfx.write_all()
+            except Exception:
+                pass
             for f in os.listdir(SOUND_DIR):
                 if f.endswith(".wav"):
                     self.s[f[:-4]] = pygame.mixer.Sound(os.path.join(SOUND_DIR, f))
+            theme = os.path.join(SOUND_DIR, "theme.ogg")
+            if os.path.exists(theme):
+                # new warm stereo soundtrack replaces the old beepy title loop and the
+                # gameplay engine drone; falls back to the old WAVs if it is missing
+                try:
+                    music = pygame.mixer.Sound(theme)
+                    self.s["title_theme"] = music
+                    self.s["ambience"] = music
+                    self.theme_loaded = True
+                except Exception:
+                    self.theme_loaded = False
             self.ok = True
+            try:
+                import roomsfx
+                self.rooms = roomsfx.RoomSounds(self)
+            except Exception:
+                self.rooms = None
             self.amb_chan = pygame.mixer.Channel(0)
             self.music_chan = pygame.mixer.Channel(1)
         except Exception:
@@ -161,7 +236,10 @@ class Sounds:
             return
         self.amb_chan.stop()
         if on and self.amb_on and not self.muted and name in self.s:
-            self.s[name].set_volume(0.35 if name == "ambience" else 0.5)
+            if self.theme_loaded and name in ("ambience", "title_theme"):
+                self.s[name].set_volume(0.5 if name == "ambience" else 0.6)
+            else:
+                self.s[name].set_volume(0.35 if name == "ambience" else 0.5)
             self.amb_chan.play(self.s[name], loops=-1)
 
     def toggle_mute(self):

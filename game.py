@@ -20,6 +20,9 @@ import scenery
 import pads
 import screenfit
 from audio import Sounds
+import doors
+import floors
+import bridge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPRITE_DIR = os.path.join(HERE, "assets", "sprites")
@@ -52,6 +55,11 @@ CRYO_SECONDS = 14 * 60          # time from -196 to 0 with life-support offline
 CRYO_SLOW = 0.55                # thaw rate once the Cryo Life-Support Computer is repaired
 ENTRY_GRACE = 0.9           # no alien / spark damage just after walking through a door
 ALIEN_DOOR_CLEAR = 1.6      # aliens keep this far away from doorway arrival tiles
+DOOR_OPEN_R = 1.75          # an unlocked blast door slides open when the player is this close
+DOOR_CLOSE_R = 2.35         # ... and shuts again once they are this far away (hysteresis)
+DOOR_SLIDE_T = 0.42         # seconds for a door to slide fully open or shut
+DOOR_ARRIVE_DELAY = 0.35    # arrival door stays open briefly before whooshing shut
+DOOR_RETURN = 0.22          # moving back towards the arrival door by this much reopens it
 
 DIRS = ship.DIRS
 FACING_ORDER = ship.FACING_ORDER
@@ -328,6 +336,9 @@ class Game:
         self.pending = None
         self.entry_side = None
         self.entry_pos = None
+        self.doors_state = {}
+        self.door_room = None
+        self.reset_doors()
         self.aliens = {}
         for rid, lst in ship.ALIENS.items():
             self.aliens[rid] = [Alien(sp, x, y, self.rng) for sp, x, y in lst]
@@ -376,6 +387,77 @@ class Game:
 
     def door_open(self, room, side):
         return side not in room.locked or self.unlocked
+
+    # ---------------------------------------------------------------- blast doors
+    def reset_doors(self, arrival=None):
+        """Closed doors for the current room; the arrival doorway starts open and
+        whooshes shut behind the player as they step into the room."""
+        self.door_room = self.room_id
+        self.doors_state = {}
+        for side in self.room.doors:
+            st = dict(amount=0.0, want=False, latch=False, latch_d=0.0, delay=0.0, moving=0)
+            if side == arrival:
+                st.update(amount=1.0, latch=True, delay=DOOR_ARRIVE_DELAY,
+                          latch_d=self.door_distance(self.room, side))
+            self.doors_state[side] = st
+
+    def door_distance(self, room, side):
+        a, b = room.door_span(side)
+        mid = (a + b) / 2
+        cx, cy = {"N": (mid, 0.0), "S": (mid, float(room.h)),
+                  "W": (0.0, mid), "E": (float(room.w), mid)}[side]
+        return math.hypot(self.px - cx, self.py - cy)
+
+    def door_amount(self, side):
+        st = self.doors_state.get(side)
+        return st["amount"] if st else 0.0
+
+    def door_locked(self, room, side):
+        return not self.door_open(room, side)
+
+    def update_doors(self, dt):
+        if self.door_room != self.room_id or set(self.doors_state) != set(self.room.doors):
+            self.reset_doors()
+        room = self.room
+        for side, st in self.doors_state.items():
+            d = self.door_distance(room, side)
+            if self.door_locked(room, side):
+                st["want"] = False
+                st["latch"] = False
+            else:
+                if st["latch"]:
+                    # arrival door: stays committed to closing until the player has walked
+                    # away, or turns back towards the door to leave again
+                    if d > DOOR_CLOSE_R or d < st["latch_d"] - DOOR_RETURN:
+                        st["latch"] = False
+                if st["latch"]:
+                    st["want"] = False
+                elif st["want"]:
+                    if d > DOOR_CLOSE_R:
+                        st["want"] = False
+                elif d < DOOR_OPEN_R:
+                    st["want"] = True
+            if st["delay"] > 0:
+                st["delay"] -= dt
+                target = st["amount"]
+            else:
+                target = 1.0 if st["want"] else 0.0
+            prev = st["amount"]
+            if target > prev:
+                st["amount"] = min(target, prev + dt / DOOR_SLIDE_T)
+            elif target < prev:
+                st["amount"] = max(target, prev - dt / DOOR_SLIDE_T)
+            # sounds: one whoosh when a leaf starts moving each way
+            if st["amount"] > prev + 1e-9:
+                if st["moving"] != 1:
+                    st["moving"] = 1
+                    self.snd.play("door_open", 0.7)
+            elif st["amount"] < prev - 1e-9:
+                if st["moving"] != -1:
+                    st["moving"] = -1
+                    self.snd.play("door_close", 0.7)
+            else:
+                st["moving"] = 0
 
     @staticmethod
     def arrival_point(room, side):
@@ -431,6 +513,8 @@ class Game:
         if y > room.h - m and not edge_ok("S", y, False):
             return True
         if x < -0.6 or y < -0.6 or x > room.w + 0.6 or y > room.h + 0.6:
+            return True
+        if rid == "bridge" and bridge.bow_blocked(room, x, y, m):
             return True
         for sx, sy, hx, hy in self.solids(rid):
             if abs(x - sx) < hx + r and abs(y - sy) < hy + r:
@@ -656,6 +740,8 @@ class Game:
     # ---------------------------------------------------------------- update
     def update(self, dt, keys=None, pad_move=None):
         self.title_t += dt
+        if getattr(self.snd, "rooms", None) is not None:
+            self.snd.rooms.update(self, dt)   # soft, rate-limited room sound effects
         if self.state == "victory_anim":
             self.victory_t += dt
             if self.victory_t > 7.0:
@@ -684,6 +770,8 @@ class Game:
             fx["t"] += dt
         self.effects = [fx for fx in self.effects if fx["t"] < 1.4]
 
+        self.update_doors(dt)
+
         # fade transitions
         if self.fade_dir:
             self.fade += self.fade_dir * dt / FADE
@@ -705,7 +793,7 @@ class Game:
         for rb in self.robots:
             rb.update(dt, self)
         self.chirp_t -= dt
-        if self.aliens.get(self.room_id) and self.chirp_t <= 0:
+        if self.aliens.get(self.room_id) and self.chirp_t <= 0 and getattr(self.snd, "rooms", None) is None:
             self.snd.play("chirp", 0.35)
             self.chirp_t = self.rng.uniform(3.0, 6.0)
 
@@ -801,6 +889,10 @@ class Game:
                     self.px, self.py = tx, ty
                     moved += PLAYER_SPEED * dt
                     break
+        if moved == 0.0 and self.room_id == "bridge" and (want_dx or want_dy):
+            # slide along the angled prow bulkheads instead of stopping dead
+            if bridge.slide_along_bow(self, self.room_id, want_dx, want_dy):
+                moved += math.hypot(want_dx, want_dy)
         if moved > 0:
             self.walk_phase += moved / 1.1
             self.step_credit += moved
@@ -864,7 +956,7 @@ class Game:
             target, tside = room.doors[side]
             self.pending = (target, tside)
             self.fade_dir = 1
-            self.snd.play("door", 0.6)
+            self.snd.play("door_close", 0.45)
 
     def arrive(self):
         target, tside = self.pending
@@ -899,6 +991,7 @@ class Game:
                 if placed:
                     break
         self.grace = ENTRY_GRACE
+        self.reset_doors(arrival=tside)
         self.clear_arrivals(room)
         self.healed_here = False
         if target not in self.visited:
@@ -1001,11 +1094,13 @@ class Game:
         a, x, y = self.btn("A", "Enter"), self.btn("X", "Space"), self.btn("Y", "M")
         rt, start, b = self.btn("RT", ""), self.btn("START", "P"), self.btn("B", "Esc")
         lb, rb = self.btn("LB", "Tab"), self.btn("RB", "Tab")
+        back = self.btn("BACK", "Esc")
         return [
             "Left stick or D-pad: turn and walk",
             f"{a} / {rt}: walk forwards      {x}: pick up, drop, fit, repair",
             f"{lb} / {rb}: swap Archie / Holly      {y}: ship map",
             f"{start}: pause      {b}: back",
+            f"Hold {back} for a second: quit",
         ]
 
     def apply_pad(self, dt):
@@ -1023,10 +1118,7 @@ class Game:
         if self.state in ("title", "name"):
             for dx, dy in self._menu_repeat.pulses(pad.menu_vector(), dt):
                 self._pad_menu(dx, dy)
-        combo = pad.buttons[pads.X] and pad.buttons[pads.B]
         for button in sorted(pad.pressed):
-            if combo and button in (pads.X, pads.B):
-                continue          # X + B held together is the quit chord, not an action
             self._pad_button(button)
 
     def pad_walk(self):
@@ -1137,7 +1229,7 @@ class Game:
                 self.finish("won")
             return
         if st == "map":
-            if button in (pads.Y, pads.BACK, pads.B, pads.START):
+            if button in (pads.Y, pads.B, pads.START):
                 self.state = "play"
             return
         if st == "pause":
@@ -1145,14 +1237,14 @@ class Game:
                 self.state = "play"
             elif button == pads.B:
                 self._to_title()
-            elif button in (pads.Y, pads.BACK):
+            elif button == pads.Y:
                 self.state = "map"
             return
         if st != "play":
             return
         if button == pads.X:
             self.action()
-        elif button in (pads.Y, pads.BACK):
+        elif button == pads.Y:
             self.state = "map"
         elif button == pads.START:
             self.state = "pause"
@@ -1162,17 +1254,6 @@ class Game:
             self.character = "holly" if self.character == "archie" else "archie"
             self.snd.play("swap")
             self.say(f"Now playing as {self.character.capitalize()}", 1.6)
-
-    def quit_chord(self, dt):
-        """Holding X and B together for a second leaves the game (exit code 75)."""
-        if self.pads is None:
-            return False
-        held = any(p.buttons[pads.X] and p.buttons[pads.B] for p in self.pads.order)
-        if held:
-            self._quit_held = getattr(self, "_quit_held", 0.0) + dt
-            return self._quit_held >= 1.0
-        self._quit_held = 0.0
-        return False
 
     # ---------------------------------------------------------------- drawing
     def text(self, s, font, col, pos, anchor="topleft", shadow=True):
@@ -1219,47 +1300,14 @@ class Game:
         surf = pygame.Surface((W, H), pygame.SRCALPHA)
         v = View(room)
         w, h = room.w, room.h
-        # slab sides
-        for (x0, y0), (x1, y1), k in (((0, h), (w, h), 0.45), ((w, 0), (w, h), 0.35)):
+        # slab sides (the tapered Bridge draws its own deck edge later)
+        tapered = bridge.is_bridge(room)
+        for (x0, y0), (x1, y1), k in (() if tapered else (((0, h), (w, h), 0.45), ((w, 0), (w, h), 0.35))):
             a = v.p(x0, y0)
             b = v.p(x1, y1)
             pygame.draw.polygon(surf, shade(st["f2"], k), [a, b, (b[0], b[1] + SLAB), (a[0], a[1] + SLAB)])
-        # floor tiles: spaceship deck plating
-        kind = st["kind"]
-        for x in range(w):
-            for y in range(h):
-                pts = [v.p(x, y), v.p(x + 1, y), v.p(x + 1, y + 1), v.p(x, y + 1)]
-                base = st["f1"] if (x + y) % 2 == 0 else st["f2"]
-                pygame.draw.polygon(surf, base, pts)
-                # deck plate seam with a faint lit lip
-                pygame.draw.polygon(surf, shade(base, 0.70), pts, 1)
-                inner = [v.p(x + 0.06, y + 0.06), v.p(x + 0.94, y + 0.06),
-                         v.p(x + 0.94, y + 0.94), v.p(x + 0.06, y + 0.94)]
-                pygame.draw.polygon(surf, shade(base, 1.10), inner, 1)
-                # corner rivets
-                for cx, cy in ((0.12, 0.12), (0.88, 0.12), (0.12, 0.88), (0.88, 0.88)):
-                    c = v.p(x + cx, y + cy)
-                    pygame.draw.circle(surf, shade(base, 1.45), (int(c[0]), int(c[1])), 1)
-                grated = kind in ("tube", "engineer", "reactor", "cargo", "nacelle", "drive", "airlock") \
-                    or (kind in ("corridor",) and (x + y) % 3 == 0)
-                if grated:
-                    # treadplate / grating: short recessed slots in two isometric directions
-                    dark = shade(base, 0.55)
-                    lip = shade(base, 1.32)
-                    for f in (0.3, 0.5, 0.7):
-                        a = v.p(x + f, y + 0.2)
-                        b = v.p(x + f, y + 0.8)
-                        pygame.draw.line(surf, dark, a, b, 2)
-                        pygame.draw.line(surf, lip, (a[0] + 1, a[1] + 1), (b[0] + 1, b[1] + 1), 1)
-                        a = v.p(x + 0.2, y + f)
-                        b = v.p(x + 0.8, y + f)
-                        pygame.draw.line(surf, dark, a, b, 2)
-                        pygame.draw.line(surf, lip, (a[0] + 1, a[1] + 1), (b[0] + 1, b[1] + 1), 1)
-                elif kind in ("cryo", "computer", "bridge", "lab", "medbay"):
-                    # smooth deck plates with a subtle brushed panel inset
-                    inset = [v.p(x + 0.22, y + 0.22), v.p(x + 0.78, y + 0.22),
-                             v.p(x + 0.78, y + 0.78), v.p(x + 0.22, y + 0.78)]
-                    pygame.draw.polygon(surf, shade(base, 0.90), inset, 1)
+        # floor: varied spaceship deck styles per room (see floors.py), cached per room
+        floors.draw_floor(surf, v, room)
         # recessed under-floor conduit trenches with glowing cables
         self.draw_floor_trenches(surf, v, room, st)
         for kind, dx, dy in ship.DECALS.get(rid, []):
@@ -1275,9 +1323,16 @@ class Game:
         # doorway floor markings on open edges
         for side in room.doors:
             self.draw_door_floor(surf, v, room, side, st)
-        # walls: north (y=0) and west (x=0)
-        self.draw_wall(surf, v, room, "N", st)
-        self.draw_wall(surf, v, room, "W", st)
+        if tapered:
+            # clip the deck to the pointy bow, then raise the angled prow bulkheads
+            bridge.clip_floor(surf, v, room)
+            bridge.draw_bow_conduits(surf, v, room)
+            bridge.draw_slabs(surf, v, room, st)
+            bridge.draw_background(self, surf, v, room, st)
+        else:
+            # walls: north (y=0) and west (x=0)
+            self.draw_wall(surf, v, room, "N", st)
+            self.draw_wall(surf, v, room, "W", st)
         self.room_cache[key] = (surf, v)
         return surf, v
 
@@ -1548,56 +1603,71 @@ class Game:
                     q = base(t + 0.32 + i * 0.18, WALL_H - 22)
                     pygame.draw.circle(surf, [(90, 230, 255), (255, 200, 80), (120, 255, 160)][(t + i) % 3], (int(q[0]), int(q[1])), 2)
 
-        # door
+        # doorway recess: dark passage behind the sliding blast doors (drawn live)
         if side in room.doors:
             a, b = room.door_span(side)
-            opened = self.door_open(room, side)
-            dh = DOOR_H
+            dh = doors.DOOR_H
             pts = [base(a, dh), base(b, dh), base(b), base(a)]
-            if opened:
-                pygame.draw.polygon(surf, (6, 8, 16), pts)
-                inner = [base(a + 0.15, dh - 8), base(b - 0.15, dh - 8), base(b - 0.15), base(a + 0.15)]
-                pygame.draw.polygon(surf, (14, 22, 38), inner)
-                # lit threshold strip inside the doorway
-                pygame.draw.line(surf, shade(st["accent"], 0.7), base(a + 0.15, 3), base(b - 0.15, 3), 2)
-                frame = st["accent"]
+            pygame.draw.polygon(surf, (6, 8, 16), pts)
+            inner = [base(a + 0.12, dh - 6), base(b - 0.12, dh - 6), base(b - 0.12), base(a + 0.12)]
+            pygame.draw.polygon(surf, (12, 18, 32), inner)
+            pygame.draw.line(surf, (70, 150, 190), base(a + 0.15, 2), base(b - 0.15, 2), 2)
+
+    def door_label(self, room):
+        gx, gy = room.grid
+        return f"{gx + 1}{'ABCDEFGH'[gy % 8]}"
+
+    def draw_blast_door(self, v, room, side):
+        st = self.doors_state.get(side)
+        amount = st["amount"] if st else 0.0
+        # smooth ease so the leaves glide to a stop
+        eased = amount * amount * (3 - 2 * amount)
+        locked = self.door_locked(room, side)
+        front = side in ("S", "E")
+        shade_k = 1.0 if side in ("N", "S") else 0.86
+        doors.draw_door(self.screen, v, room, side, 0.0 if locked else eased, locked,
+                        label=self.door_label(room), shade_k=shade_k, recess=front,
+                        clip=self.door_clip(v, room, side))
+
+    def door_clip(self, v, room, side):
+        """Mask that hides the sliding leaves once they pass into the jambs."""
+        cache = self.__dict__.setdefault("_door_clip_cache", {})
+        key = (room.id, side)
+        if key not in cache:
+            a, b = room.door_span(side)
+            pad = 0.02
+            dh = doors.DOOR_H + 1
+            if side == "N":
+                pts = [v.p(a - pad, 0, dh), v.p(b + pad, 0, dh), v.p(b + pad, 0, -3), v.p(a - pad, 0, -3)]
+            elif side == "S":
+                pts = [v.p(a - pad, room.h, dh), v.p(b + pad, room.h, dh), v.p(b + pad, room.h, -3), v.p(a - pad, room.h, -3)]
+            elif side == "W":
+                pts = [v.p(0, a - pad, dh), v.p(0, b + pad, dh), v.p(0, b + pad, -3), v.p(0, a - pad, -3)]
             else:
-                pygame.draw.polygon(surf, (120, 40, 40), pts)
-                for i in range(6):
-                    z = 10 + i * 19
-                    pygame.draw.line(surf, (230, 190, 60), base(a, z), base(b, z + 10), 4)
-                frame = (240, 80, 60)
-            # heavy bulkhead frame
-            pygame.draw.polygon(surf, shade(frame, 0.55), pts, 8)
-            pygame.draw.polygon(surf, frame, pts, 3)
-            # door header: bulkhead lintel with warning chevrons and status LEDs
-            hz0, hz1 = dh + 6, min(WALL_H - 4, dh + 34)
-            head = [base(a - 0.25, hz1), base(b + 0.25, hz1), base(b + 0.25, hz0), base(a - 0.25, hz0)]
-            pygame.draw.polygon(surf, shade(wc, 0.62), head)
-            pygame.draw.polygon(surf, shade(frame, 0.9), head, 2)
-            tt = a - 0.2
-            i = 0
-            while tt < b + 0.2:
-                t2 = min(b + 0.25, tt + 0.22)
-                col = (240, 200, 60) if i % 2 == 0 else (35, 35, 40)
-                pygame.draw.polygon(surf, col, [base(tt, hz0 + 9), base(t2, hz0 + 9), base(t2, hz0 + 2), base(tt, hz0 + 2)])
-                tt = t2
-                i += 1
-            led = (80, 255, 120) if opened else (255, 60, 50)
-            for lt in (a - 0.05, b + 0.05):
-                c = base(lt, (hz0 + hz1) / 2 + 5)
-                pygame.draw.circle(surf, shade(led, 0.5), (int(c[0]), int(c[1])), 5)
-                pygame.draw.circle(surf, led, (int(c[0]), int(c[1])), 3)
-            top = base((a + b) / 2, (hz0 + hz1) / 2 + 5)
-            pygame.draw.circle(surf, led, (int(top[0]), int(top[1])), 4)
+                pts = [v.p(room.w, a - pad, dh), v.p(room.w, b + pad, dh), v.p(room.w, b + pad, -3), v.p(room.w, a - pad, -3)]
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            rect = pygame.Rect(int(min(xs)) - 2, int(min(ys)) - 2, int(max(xs) - min(xs)) + 5, int(max(ys) - min(ys)) + 5)
+            mask = pygame.Surface(rect.size, pygame.SRCALPHA)
+            pygame.draw.polygon(mask, (255, 255, 255, 255), [(p[0] - rect.x, p[1] - rect.y) for p in pts])
+            cache[key] = (rect, mask)
+        return cache[key]
 
     def draw_room(self):
         bg, v = self.room_background(self.room_id)
         self.screen.blit(bg, (0, 0))
+        if self.door_room != self.room_id:
+            self.reset_doors()
+        for side in self.room.doors:
+            if side in ("N", "W"):
+                self.draw_blast_door(v, self.room, side)
         rid = self.room_id
         room = self.room
         t = self.title_t
-        if ship.STYLES[room.style]["kind"] in ("bridge", "lab"):
+        if rid == "bridge":
+            bridge.draw_viewscreen(self.screen, v, room, t, ready=self.all_online(),
+                                   jumping=self.state == "victory_anim")
+        elif ship.STYLES[room.style]["kind"] == "lab":
             self.draw_viewport_stars(v, room, t)
         if rid in ("reactor", "hyperspace"):
             self.draw_core_pulse(v, rid, t)
@@ -1618,11 +1688,17 @@ class Game:
             if not self.fixed[sid]:
                 items.append((x + y - 0.5, lambda x=x, y=y: self.draw_spark_hazard(v, x, y, t)))
         blink = self.invuln > 0 and int(self.invuln * 10) % 2 == 0
-        if not blink:
-            items.append((self.px + self.py, lambda: self.draw_player(v)))
         items.sort(key=lambda it: it[0])
         for _, fn in items:
             fn()
+        # front-wall blast doors sit on the near edges; drawn after props but before the
+        # player so an approaching character is never hidden behind them
+        blink_player = blink
+        for side in room.doors:
+            if side in ("S", "E"):
+                self.draw_blast_door(v, room, side)
+        if not blink_player:
+            self.draw_player(v)
         for fx in self.effects:
             if fx["room"] == rid:
                 self.draw_effect(v, fx)
@@ -2150,6 +2226,7 @@ class Game:
                 f"{self.btn('X', '')}: pick up, drop, fit a part or repair",
                 f"{self.btn('LB', '')} / {self.btn('RB', '')}: swap between Archie and Holly      {self.btn('Y', '')}: ship map",
                 f"{self.btn('START', '')} / {self.btn('A', '')}: resume      {self.btn('B', '')}: title screen",
+                f"Hold {self.btn('BACK', '')} for a second: quit",
             ]
         else:
             lines = [
@@ -2216,7 +2293,7 @@ class Game:
               "then engage hyperspace on the Bridge before the crew thaw!",
           ]
         for i, ln in enumerate(lines):
-            col = (255, 210, 140) if i >= 4 else (210, 220, 240)
+            col = (255, 210, 140) if i >= len(self.control_lines()) else (210, 220, 240)
             self.text(ln, "small", col, (panel.centerx, panel.top + 96 + i * 26), "center", shadow=False)
         if int(self.title_t * 1.5) % 2 == 0:
             self.text(f"PRESS {self.btn('A', 'ENTER')} TO START", "mid", (140, 255, 190), (panel.centerx, panel.bottom - 26), "center")
@@ -2394,7 +2471,6 @@ def main(argv=None):
     game.snd.ambience(True, "title_theme")
     clock = pygame.time.Clock()
     running = True
-    exit_code = 0
     while running:
         dt = min(0.05, clock.tick(60) / 1000)
         game.pads.begin_frame()
@@ -2407,9 +2483,9 @@ def main(argv=None):
                 game.handle_event(e)
         game.pads.poll()
         game.pads.finish()
-        # Holding X and B together for a second leaves cleanly, back to the launcher.
-        if game.quit_chord(dt):
-            exit_code = 75
+        # Holding Back / Share for about a second leaves cleanly, back to the launcher.
+        if game.pads.consume_quit(dt):
+            running = False
             break
         game.apply_pad(dt)
         game.update(dt, pad_move=game.pad_walk())
@@ -2427,7 +2503,7 @@ def main(argv=None):
             screen.blit(scaled, ((sw - scaled.get_width()) // 2, (sh - scaled.get_height()) // 2))
         view.present()
     pygame.quit()
-    return exit_code
+    return 0
 
 
 if __name__ == "__main__":

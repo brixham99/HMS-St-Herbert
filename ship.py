@@ -154,7 +154,7 @@ PARTS = [
 
 # Scenery props: room -> [(type, x, y)]. Props are solid.
 PROPS = {
-    "bridge": [("helm", 3.5, 1.6)],
+    "bridge": [("helm", 3.5, 2.6)],
     "sensor_dome": [("console_deco", 1.2, 1.2), ("sensor_dish", 5.6, 1.3), ("crate", 5.6, 5.4)],
     "astrogation": [("console_deco", 5.6, 1.2), ("star_table", 4.6, 4.4)],
     "captains": [("star_table", 4.9, 2.2), ("chair", 4.9, 3.6),

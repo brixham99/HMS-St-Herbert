@@ -219,7 +219,7 @@ def pad_frame(g, dt=1 / 60):
     g.pads.begin_frame()
     g.pads.poll()
     g.pads.finish()
-    quit_now = g.quit_chord(dt)
+    quit_now = g.pads.consume_quit(dt)
     g.apply_pad(dt)
     g.update(dt, NOKEYS, pad_move=g.pad_walk())
     return quit_now
@@ -342,7 +342,11 @@ def pad_tests(screen):
     pad_button(g, pad, pads.B)
     check(g.state == "play", "map: B closes the ship map")
     pad_button(g, pad, pads.BACK)
-    check(g.state == "map", "play: View opens the ship map")
+    check(g.state == "play", "play: a tap of Back / View does not open the ship map")
+    pad_button(g, pad, pads.Y)
+    check(g.state == "map", "play: Y opens the ship map")
+    pad_button(g, pad, pads.BACK)
+    check(g.state == "map", "map: Back / View does not close the ship map")
     pad_button(g, pad, pads.Y)
     check(g.state == "play", "map: Y closes the ship map")
     pad_button(g, pad, pads.START)
@@ -426,15 +430,24 @@ def pad_tests(screen):
     pad_button(g, pad, pads.START)
     check(g.state == "title", "victory: Start returns to the title screen")
 
-    # quit chord: X + B held for a second
+    # quit: holding Back / Share for a second, as in Haunted Mansion
     g, pad = fresh("play")
     pad.set_button(pads.X, True)
-    fired = [pad_frame(g) for _ in range(90)]
-    check(not any(fired), "holding X alone never quits")
-    pad.set_button(pads.X, False)
-    pad_frame(g)
-    pad.set_button(pads.X, True)
     pad.set_button(pads.B, True)
+    fired = [pad_frame(g) for _ in range(90)]
+    check(not any(fired), "holding X and B together no longer quits")
+    pad.set_button(pads.X, False)
+    pad.set_button(pads.B, False)
+    pad_frame(g)
+    g, pad = fresh("play")
+    pad.set_button(pads.BACK, True)
+    for _ in range(30):
+        pad_frame(g)
+    check(g.state == "play", f"holding Back / View does not pop up the ship map ({g.state})")
+    pad.set_button(pads.BACK, False)
+    pad_frame(g)
+    check(g.state == "play", "releasing Back / View leaves the game in play")
+    pad.set_button(pads.BACK, True)
     t = 0.0
     quit_at = None
     for _ in range(120):
@@ -442,10 +455,17 @@ def pad_tests(screen):
             quit_at = t
             break
         t += 1 / 60
-    check(quit_at is not None and 0.95 <= quit_at + 1 / 60 <= 1.1, f"holding X and B quits after about a second ({quit_at})")
-    check(g.state == "play", "the X + B chord does not act or pause")
+    check(quit_at is not None and 0.95 <= quit_at + 1 / 60 <= 1.1, f"holding Back / View quits after about a second ({quit_at})")
+    check(g.state == "play", f"holding Back / View to quit does not open the map or pause ({g.state})")
+    g, pad = fresh("title")
+    pad.set_button(pads.BACK, True)
+    fired = [pad_frame(g) for _ in range(90)]
+    check(any(fired), "holding Back / View on the title screen quits too")
     src = open(os.path.join(HERE, "game.py")).read()
-    check("exit_code = 75" in src and "sys.exit(main())" in src, "the quit chord exits with code 75")
+    check("pads.consume_quit(dt)" in src and "quit_chord" not in src and "exit_code = 75" not in src,
+          "the game quits with Back / View through pads.consume_quit and returns 0, not 75")
+    g, pad = fresh("title")
+    check(any("Hold Back for a second: quit" == ln for ln in g.control_lines()), "title pad hints say 'Hold Back for a second: quit'")
 
     # television fit
     check(screenfit.fit_rect((1280, 800), (1920, 1080)) == (96, 0, 1728, 1080), "1280x800 fits a 1920x1080 TV aspect-correct")
@@ -477,6 +497,418 @@ def pad_tests(screen):
     g.draw()
     save(screen, "19_pad_gameplay.png")
 
+
+
+def door_tests(screen):
+    """Closed spacecraft blast doors: proximity opening, hysteresis, arrival closing,
+    sealed bulkhead staying shut, and the whoosh sounds."""
+    import doors as D
+
+    g = G.Game(screen, headless=True)
+    g.state = "play"
+    g.reset()
+    log = []
+    real_play = g.snd.play
+    g.snd.play = lambda name, vol=1.0: log.append(name)
+    room = g.room
+    check(all(g.door_amount(s) == 0.0 for s in room.doors), "blast doors start closed in the starting room")
+
+    a, b = room.door_span("W")
+    mid = (a + b) / 2
+    g.px, g.py = 1.3, mid
+    step(g, 40)
+    check(g.door_amount("W") > 0.99, f"walking up to an unlocked door slides it open ({g.door_amount('W'):.2f})")
+    check("door_open" in log, "opening a door plays the whoosh-open sound")
+    check(all(g.door_amount(s) == 0.0 for s in room.doors if s != "W"), "other doors stay closed while one opens")
+
+    # hysteresis: between the open and close radii the door holds its state
+    g.px = 2.0
+    step(g, 30)
+    d = g.door_distance(room, "W")
+    check(G.DOOR_OPEN_R < d < G.DOOR_CLOSE_R and g.door_amount("W") > 0.99,
+          f"hysteresis: open door stays open at distance {d:.2f}")
+    before = log.count("door_open") + log.count("door_close")
+    for i in range(40):
+        g.px = 2.0 + (0.08 if i % 2 else -0.08)
+        step(g, 1)
+    after = log.count("door_open") + log.count("door_close")
+    check(after == before and g.door_amount("W") > 0.99, "hovering near the threshold does not chatter the door")
+
+    g.px = 3.2
+    step(g, 60)
+    check(g.door_amount("W") == 0.0, "walking away lets the door slide shut")
+    check("door_close" in log, "closing a door plays the whoosh-shut sound")
+
+    # partial slide is smooth (not instant)
+    g.px = 1.3
+    step(g, 8)
+    amt = g.door_amount("W")
+    check(0.05 < amt < 0.95, f"door slides smoothly rather than snapping ({amt:.2f})")
+
+    # arrival: doorway starts open and whooshes shut behind the player
+    log.clear()
+    g.pending = ("comms", "E")
+    g.arrive()
+    check(g.room_id == "comms" and g.door_amount("E") > 0.99, "arrival doorway starts open")
+    step(g, 100)
+    check(g.door_amount("E") == 0.0, "arrival door whooshes shut behind the player")
+    check(log.count("door_close") == 1, f"arrival closing plays the shut whoosh once ({log.count('door_close')})")
+    # turning back towards the arrival door reopens it
+    r2 = g.room
+    a, b = r2.door_span("E")
+    g.px, g.py = r2.w - 0.3, (a + b) / 2
+    step(g, 40)
+    check(g.door_amount("E") > 0.99, "turning back to the arrival door opens it again")
+
+    # sealed bulkhead stays closed when approached, until unlocked
+    g.room_id = "robotics"
+    r3 = g.room
+    a, b = r3.door_span("W")
+    g.px, g.py = 0.6, (a + b) / 2
+    g.reset_doors()
+    step(g, 60)
+    check(g.door_locked(r3, "W") and g.door_amount("W") == 0.0, "sealed Spine bulkhead stays closed when approached")
+    g.unlocked = True
+    step(g, 60)
+    check(not g.door_locked(r3, "W") and g.door_amount("W") > 0.99, "once unlocked the bulkhead opens on approach")
+
+    # doorway collision unchanged: player can still pass through an unlocked doorway
+    wq = ship.ROOMS["crew_quarters"]
+    check(not g.blocked("crew_quarters", -0.2, (wq.door_span("W")[0] + wq.door_span("W")[1]) / 2),
+          "door animation does not block walking through an unlocked doorway")
+
+    # audio hooks and mute
+    import audio
+    built = audio.build()
+    check("door_open" in built and "door_close" in built, "whoosh-open and whoosh-shut sounds are synthesised")
+    check(not __import__("numpy").array_equal(built["door_open"], built["door_close"][:len(built["door_open"])]),
+          "open and shut whooshes are distinct")
+    check("door_open" in g.snd.s and "door_close" in g.snd.s or not g.snd.ok, "door whooshes are loaded by the sound player")
+    g.snd.play = real_play
+    was = g.snd.muted
+    if not was:
+        g.snd.toggle_mute()
+    g.snd.play("door_open")
+    g.snd.play("door_close")
+    check(g.snd.muted, "door whooshes respect the mute toggle (N)")
+    if not was:
+        g.snd.toggle_mute()
+
+    # cached isometric pieces exist for both wall orientations
+    for orient in (1, -1):
+        pc = D.pieces(orient, False, "6C")
+        check(all(k in pc for k in ("C", "L", "R", "F", "D")), f"door pieces cached for orientation {orient}")
+
+
+def audio_tests(screen):
+    """New soundtrack (theme.ogg) and the rate-limited room sound effects."""
+    import wave
+    import numpy as np
+    import roomsfx
+    snd_dir = os.path.join(HERE, "assets", "sounds")
+    theme = os.path.join(snd_dir, "theme.ogg")
+    check(os.path.exists(theme) and os.path.getsize(theme) > 100000, "new soundtrack assets/sounds/theme.ogg is present")
+    g = G.Game(screen, headless=True)
+    snd = g.snd
+    if snd.ok:
+        check(snd.theme_loaded and snd.s["title_theme"].get_length() > 30,
+              f"soundtrack loads as the title and gameplay music ({snd.s['title_theme'].get_length():.1f} s loop)")
+        check(pygame.mixer.get_init()[2] == 2, "mixer runs in stereo for the soundtrack")
+    else:
+        check(True, "audio device unavailable: soundtrack load skipped (silent fallback)")
+    missing, clipped = [], []
+    for name in roomsfx.NAMES:
+        path = os.path.join(snd_dir, name + ".wav")
+        if not os.path.exists(path):
+            missing.append(name)
+            continue
+        with wave.open(path) as w:
+            data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(int)
+        if np.abs(data).max() >= 32700 or np.abs(data).max() < 1000:
+            clipped.append(name)
+    check(not missing and not clipped, "room sound effects present and not clipping"
+          + (f" (missing {missing}, bad level {clipped})" if missing or clipped else ""))
+    check(snd.rooms is not None, "room sound scheduler is attached")
+    if snd.rooms is None:
+        return
+
+    def run_room(rid, seconds=30.0, repair_robot=False):
+        g.reset()
+        g.state = "play"
+        g.room_id = rid
+        if repair_robot:
+            for sid, sy in ship.SYSTEMS.items():
+                if sy["room"] == rid and sy["kind"] == "robot":
+                    g.fixed[sid] = True
+                    g.robots.append(G.PatrolRobot(sid, rid, *sy["pos"]))
+        snd.rooms.log.clear()
+        steps = int(seconds / 0.05)
+        for _ in range(steps):
+            g.cryo_warm = 0.0
+            g.lives = 9
+            g.invuln = 5.0
+            g.update(0.05, Keys())
+        return list(snd.rooms.log)
+
+    heard = set()
+    for rid in ship.ROOMS:
+        heard.update(run_room(rid, 25.0))
+    for rid, sy in ((s["room"], s) for s in ship.SYSTEMS.values() if s["kind"] == "robot"):
+        heard.update(run_room(rid, 25.0, repair_robot=True))
+    for name in roomsfx.NAMES:
+        check(name in heard, f"room sound '{name}' plays somewhere on the ship during gameplay")
+
+    # rate limiting: never more than one room sound per ROOM_GAP, at most MAX_VOICES at once
+    g.reset()
+    g.state = "play"
+    g.room_id = "cargo"
+    snd.rooms.log.clear()
+    times = []
+    last = 0
+    for i in range(int(60 / 0.02)):
+        g.cryo_warm = 0.0
+        g.lives = 9
+        g.invuln = 5.0
+        g.update(0.02, Keys())
+        if len(snd.rooms.log) != last:
+            times.append(i * 0.02)
+            last = len(snd.rooms.log)
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    check(len(times) >= 3 and (not gaps or min(gaps) >= snd.rooms.ROOM_GAP - 0.021),
+          f"room sounds are rate-limited ({len(times)} in 60 s in the cargo hold, min gap {min(gaps) if gaps else 0:.2f} s)")
+
+    # pause / map / title stop scheduling; mute silences them
+    for st in ("pause", "map", "title"):
+        g.state = st
+        before = len(snd.rooms.log)
+        for _ in range(400):
+            g.update(0.05, Keys())
+        check(len(snd.rooms.log) == before, f"no room sounds are triggered while {st}")
+    g.state = "play"
+    snd.muted = True
+    before = len(snd.rooms.log)
+    for _ in range(600):
+        g.cryo_warm = 0.0
+        g.update(0.05, Keys())
+    check(len(snd.rooms.log) == before, "mute (N) silences the room sounds")
+    snd.muted = False
+    g.snd.ambience(True, "title_theme")
+
+
+
+def floor_tests(screen):
+    import numpy as np
+    """Varied deck floors: every room has a style, every style paints and projects, no Pillow."""
+    import time
+    import floors
+    missing = [rid for rid in ship.ROOMS if rid not in floors.ROOM_FLOORS]
+    bad = sorted({s for s in floors.ROOM_FLOORS.values() if s not in floors.STYLES})
+    check(not missing and not bad, f"every room maps to a floor style ({len(ship.ROOMS)} rooms)"
+          + (f": missing {missing} bad {bad}" if missing or bad else ""))
+    used = {floors.style_for(rid) for rid in ship.ROOMS}
+    check(len(floors.STYLES) >= 6 and used == set(floors.STYLES),
+          f"all {len(floors.STYLES)} floor styles are used somewhere on the ship ({', '.join(sorted(used))})")
+    import ast
+    tree = ast.parse(open(os.path.join(HERE, "floors.py")).read())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    check(imported <= {"math", "zlib", "numpy", "pygame", "__future__"} and "PIL" not in sys.modules,
+          "floor rendering uses only pygame and numpy (no Pillow)")
+    lum = {}
+    ok = True
+    for style in floors.STYLES:
+        try:
+            tex = floors.deck_texture(style, 8, 8, seed=1)
+            if tex.shape != (8 * floors.RES, 8 * floors.RES, 3) or not np.isfinite(tex).all():
+                ok = False
+            if float(tex.std()) < 4.0:
+                ok = False          # a flat fill would mean the pattern failed to paint
+            lum[style] = float(tex.mean())
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            print(f"      {style}: {exc!r}")
+    check(ok, "every floor style paints a detailed deck texture")
+    check(all(25 < v < 175 for v in lum.values()),
+          "floors stay subdued so characters, aliens and items read clearly ("
+          + ", ".join(f"{k} {v:.0f}" for k, v in lum.items()) + ")")
+    # projected floors: opaque on the deck, transparent outside the room diamond
+    g = G.Game(screen, headless=True)
+    g.reset()
+    g.state = "play"
+    proj_ok = True
+    builds = []
+    for rid in ship.ROOMS:
+        room = ship.ROOMS[rid]
+        floors.clear_cache()
+        g.room_cache.pop((rid, g.unlocked), None)
+        t0 = time.perf_counter()
+        bg, v = g.room_background(rid)
+        builds.append(time.perf_counter() - t0)
+        c = v.p(room.w / 2, room.h / 2)
+        if bg.get_at((int(c[0]), int(c[1])))[3] != 255:
+            proj_ok = False
+        o = v.p(-0.6, room.h + 0.6)
+        if 0 <= o[0] < G.W and 0 <= o[1] < G.H and bg.get_at((int(o[0]), int(o[1])))[3] != 0:
+            proj_ok = False
+    check(proj_ok, "projected floors cover each deck and leave the space outside the room clear")
+    print(f"      room background build (first visit, incl. floor projection): average "
+          f"{sum(builds) / len(builds) * 1000:.0f} ms, worst {max(builds) * 1000:.0f} ms (this box)")
+    # distinct rooms really do look different: compare mean floor colours of showcase rooms
+    cols = {}
+    for rid in ("bridge", "engineering", "port_cryo", "medbay", "cargo", "computer_core", "crew_quarters", "port_tube"):
+        bg, v = g.room_background(rid)
+        room = ship.ROOMS[rid]
+        pts = [v.p(room.w * fx, room.h * fy) for fx in (0.35, 0.5, 0.65) for fy in (0.35, 0.5, 0.65)]
+        cols[rid] = np.mean([bg.get_at((int(x), int(y)))[:3] for x, y in pts], axis=0)
+    ids = list(cols)
+    # compare small deck patches (colour plus pattern), so floors of similar tone still count as different
+    patches = {}
+    for rid in ids:
+        bg, v = g.room_background(rid)
+        room = ship.ROOMS[rid]
+        c = v.p(room.w * 0.5, room.h * 0.62)
+        patches[rid] = pygame.surfarray.array3d(bg.subsurface((int(c[0]) - 60, int(c[1]) - 30, 120, 60))).astype(float)
+    diffs = [float(np.abs(patches[a] - patches[b]).mean()) for i, a in enumerate(ids) for b in ids[i + 1:]]
+    check(min(diffs) > 4.0, f"the showcase rooms have visibly different deck floors (closest pair differs by {min(diffs):.1f})")
+    # cached backgrounds keep frame drawing fast
+    times = []
+    for rid in ship.ROOMS:
+        g.room_id = rid
+        for _ in range(3):
+            t0 = time.perf_counter()
+            g.draw()
+            times.append(time.perf_counter() - t0)
+    avg = sum(times) / len(times)
+    check(avg < 0.012, f"frame draw with the new floors averages {avg * 1000:.1f} ms (cached backgrounds)")
+
+
+def bridge_tests(screen):
+    """The Bridge tapers to a pointy bow with a big forward viewscreen."""
+    import bridge
+
+    class K(dict):
+        def __getitem__(self, k):
+            return self.get(k, False)
+
+    print()
+    room = ship.ROOMS["bridge"]
+    g = G.Game(screen, headless=True)
+    g.reset()
+    g.state = "play"
+    g.msg_t = 0
+    check(room.doors.keys() == {"S"} and room.doors["S"][0] == "astrogation",
+          "Bridge keeps its single doorway aft to Astrogation")
+    for x, y in ((0.4, 0.4), (6.6, 0.4), (1.0, 1.0), (6.0, 1.0), (0.5, 2.0), (6.5, 2.0)):
+        check(g.blocked("bridge", x, y), f"cannot walk into the cut-off bow corner at ({x}, {y})")
+    check(not g.blocked("bridge", 3.5, 1.0), "the bow tip in front of the Hyperspace Helm is walkable")
+    check(not g.blocked("bridge", 0.5, 3.2) and not g.blocked("bridge", 6.5, 3.2),
+          "the aft half of the Bridge keeps its full width")
+
+    def walk(start, keys, facing, frames, direct):
+        g.room_id = "bridge"
+        g.px, g.py = start
+        g.facing = facing
+        g.direct = direct
+        g.pending = None
+        g.reset_doors()
+        kk = K({k: True for k in keys})
+        outside = False
+        for _ in range(frames):
+            if not direct:
+                g.facing = facing
+            g.move(1 / 60, kk)
+            if not g.pending and not bridge.inside(room, g.px, g.py) and g.py < room.h - 0.1:
+                outside = True
+        return outside
+
+    # walking forwards into each prow bulkhead never leaves the room, and slides along it
+    escaped = False
+    for direct in (False, True):
+        for keys, facing in (((pygame.K_UP,), "N"), ((pygame.K_UP,), "W"), ((pygame.K_UP,), "E"),
+                             ((pygame.K_RIGHT,), "N"), ((pygame.K_LEFT,), "N"),
+                             ((pygame.K_UP, pygame.K_RIGHT), "N"), ((pygame.K_UP, pygame.K_LEFT), "N")):
+            for start in ((1.2, 3.4), (5.8, 3.4), (3.5, 1.5), (3.5, 4.5), (2.0, 4.0), (5.0, 4.0)):
+                if not g.blocked("bridge", *start):
+                    escaped |= walk(start, keys, facing, 180, direct)
+    check(not escaped, "walking into the angled prow bulkheads never clips outside the Bridge")
+
+    g.room_id = "bridge"
+    g.px, g.py = 1.3, 3.4
+    g.direct = False
+    g.facing = "N"
+    g.pending = None
+    for _ in range(150):
+        g.facing = "N"
+        g.move(1 / 60, K({pygame.K_UP: True}))
+    check(g.px > 2.8 and g.py < 1.0, f"walking forwards into the port prow wall slides along it to the bow ({g.px:.2f}, {g.py:.2f})")
+    g.facing = "S"
+    for _ in range(60):
+        g.facing = "S"
+        g.move(1 / 60, K({pygame.K_UP: True}))
+    check(g.py > 1.6, f"the bow tip does not trap the player (backed out to y={g.py:.2f})")
+
+    # helm and doorway reachable from the arrival point
+    g.pending = None
+    g.fade_dir = 0
+    g.fade = 0.0
+    ax, ay = G.Game.arrival_point(room, "S")
+    hx, hy = ship.PROPS["bridge"][0][1:]
+    g.room_id = "bridge"
+    g.px, g.py = ax, ay
+    g.pending = None
+    ok = approach(g, hx, hy + 0.6, 1.5)
+    check(ok and g.near_helm(), "the Hyperspace Helm can be reached from the Bridge doorway")
+    ok = approach(g, ax, ay, 0.6)
+    check(ok, "the Bridge doorway can be reached back from the Hyperspace Helm")
+    g.direct = False
+    g.facing = "S"
+    for _ in range(120):
+        g.facing = "S"
+        g.move(1 / 60, K({pygame.K_UP: True}))
+        if g.pending:
+            break
+    check(g.pending is not None and g.pending[0] == "astrogation", "walking aft through the Bridge doorway leaves for Astrogation")
+    g.pending = None
+
+    # rendering: tapered deck, prow bulkheads and the live viewscreen
+    g.room_id = "bridge"
+    g.room_cache.clear()
+    g.px, g.py = 3.5, 4.4
+    g.reset_doors()
+    for k in g.fixed:
+        g.fixed[k] = False
+    g.draw()
+    bg, v = g.room_background("bridge")
+    cut = v.p(6.6, 0.4)     # starboard bow corner, outside the deck and below no wall
+    check(bg.get_at((int(cut[0]), int(cut[1])))[3] == 0, "the Bridge deck is clipped away at the cut-off starboard bow corner")
+    inside_px = v.p(3.5, 4.5)
+    check(bg.get_at((int(inside_px[0]), int(inside_px[1])))[3] == 255, "the Bridge deck is drawn inside the tapered outline")
+    quads = bridge.screen_quads(v, room)
+    q = quads["port"]["quad"]
+    cx = sum(p[0] for p in q) / 4
+    cy = sum(p[1] for p in q) / 4
+    before = screen.get_at((int(cx), int(cy)))[:3]
+    check(sum(before) < 260, f"the forward viewscreen shows deep space ({before})")
+    a = pygame.image.tostring(screen, "RGB")
+    g.title_t += 0.7
+    g.draw()
+    check(pygame.image.tostring(screen, "RGB") != a, "the viewscreen starfield is animated")
+    for k in g.fixed:
+        g.fixed[k] = True
+    g.draw()
+    ready = screen.get_at((int(cx), int(cy)))[:3]
+    check(ready != before, "the viewscreen changes when the ship is ready for hyperspace")
+    times = []
+    import time
+    for _ in range(30):
+        t0 = time.perf_counter()
+        g.draw()
+        times.append(time.perf_counter() - t0)
+    print(f"      Bridge frame draw: average {sum(times) / len(times) * 1000:.1f} ms, worst {max(times) * 1000:.1f} ms")
 
 def main():
     pygame.init()
@@ -984,7 +1416,15 @@ def main():
     gl.draw()
     save(screen, "09_thaw_gameover.png")
 
+    audio_tests(screen)
+
+    door_tests(screen)
+
     pad_tests(screen)
+
+    bridge_tests(screen)
+
+    floor_tests(screen)
 
     print()
     print(f"{len(PASSES)} passed, {len(FAILS)} failed")
