@@ -956,7 +956,6 @@ class Game:
             target, tside = room.doors[side]
             self.pending = (target, tside)
             self.fade_dir = 1
-            self.snd.play("door_close", 0.45)
 
     def arrive(self):
         target, tside = self.pending
