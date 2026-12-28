@@ -49,7 +49,7 @@ ROOM_FLOORS = {
     "medbay": "medbay",
     # heavy cargo / airlock treadplate
     "cargo": "cargo", "port_airlock": "cargo", "starboard_airlock": "cargo", "robotics": "cargo",
-    "aft_store": "cargo",
+    "aft_store": "cargo", "pod_bay_doors": "cargo",
     # raised server deck
     "computer_core": "server", "comms": "server",
     # habitation

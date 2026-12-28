@@ -494,6 +494,10 @@ PROPS = {
 
 
 def draw_prop(s, v, kind, x, y, t):
+    if kind == "eva_pod":
+        import podbay
+        podbay.eva_pod(s, v, x, y, t)
+        return True
     fn = PROPS.get(kind)
     if fn:
         fn(s, v, x, y, t)
@@ -541,9 +545,12 @@ def decal_reactor_pad(s, v, x, y, t=0.0):
 
 
 def decal_drive_pad(s, v, x, y, t=0.0):
-    hazard_border(s, v, x - 1.8, y - 1.8, x + 1.8, y + 1.8)
-    ring(s, v, x, y, 1.45, (170, 130, 255), 2)
-    ring(s, v, x, y, 1.2, (120, 90, 210), 1)
+    import ship
+    k = ship.HYPERDRIVE_SCALE
+    h = 1.8 * k
+    hazard_border(s, v, x - h, y - h, x + h, y + h, width=0.22 * k, step=0.3 * k)
+    ring(s, v, x, y, 1.45 * k, (170, 130, 255), round(2 * k))
+    ring(s, v, x, y, 1.2 * k, (120, 90, 210), round(1 * k))
 
 
 def decal_airlock_hatch(s, v, x, y, t=0.0):
@@ -594,6 +601,10 @@ DECAL_DRAW = {
 
 
 def draw_decal(s, v, kind, x, y):
+    if kind == "pod_launch":
+        import podbay
+        podbay.launch_deck(s, v, x, y)
+        return
     fn = DECAL_DRAW.get(kind)
     if fn:
         fn(s, v, x, y)

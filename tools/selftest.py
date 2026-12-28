@@ -970,8 +970,8 @@ def main():
             g.draw_corner_map()
         except Exception as exc:  # noqa: BLE001
             render_errors.append(f"{rid}: {exc!r}")
-    check(len(ship.ROOMS) == 41 and not render_errors,
-          "all 41 rooms render cleanly with zero exceptions" + (f": {render_errors}" if render_errors else ""))
+    check(len(ship.ROOMS) == 42 and not render_errors,
+          "all 42 rooms render cleanly with zero exceptions" + (f": {render_errors}" if render_errors else ""))
 
     # doorway arrivals: unobstructed for the player and inside the alien keep-out zone
     unsafe = []
@@ -1354,7 +1354,7 @@ def main():
     gs.draw_corner_map()
     save(screen, "10_reactor_core.png")
 
-    place("hyperspace", 4.2, 5.4, "N")
+    place("hyperspace", 4.4, 6.05, "N")
     gs.draw()
     save(screen, "11_hyperspace_drive.png")
 
@@ -1427,7 +1427,430 @@ def main():
 
     floor_tests(screen)
 
+    pod_bay_tests(screen)
+
+    hyperdrive_tests(screen)
+
     tubing_tests(screen)
+
+    royal_tests(screen)
+
+def pod_bay_tests(screen):
+    import ast
+    import floors
+
+    rid = "pod_bay_doors"
+    room = ship.ROOMS.get(rid)
+    exists = (room is not None and room.name == "Pod Bay Doors" and room.grid == (6, 9)
+              and ship.GRID.get((6, 9)) == rid)
+    check(exists, "Pod Bay Doors fills the bottom-right gap in the ship map")
+    if not exists:
+        return
+    check(floors.ROOM_FLOORS.get(rid) == "cargo" and G.MAP_SHORT.get(rid) == "Pod Bay Doors",
+          "Pod Bay Doors has its cargo treadplate floor and map label")
+    check(all(ship.path(start, rid, unlocked=False) is not None
+              for start in ("port_cryo", "starboard_cryo")),
+          "Pod Bay Doors is reachable from both Cryo Chambers before the sealed bulkhead opens")
+    check(room.doors == {"N": ("sb_nacelle", "S")}
+          and ship.ROOMS["sb_nacelle"].doors.get("S") == (rid, "N"),
+          "Pod Bay Doors connects both ways to the Starboard Nacelle")
+
+    g = G.Game(screen, headless=True)
+    g.reset()
+    g.state = "play"
+    g.aliens = {}
+    blocked = []
+    for here, side in ((rid, "N"), ("sb_nacelle", "S")):
+        r = ship.ROOMS[here]
+        a, b = r.door_span(side)
+        for i in range(9):
+            along = a + 0.3 + (b - a - 0.6) * i / 8
+            for j in range(9):
+                depth = 0.4 + j * 0.2
+                x, y = (along, depth) if side == "N" else (along, r.h - depth)
+                if g.blocked(here, x, y):
+                    blocked.append((here, round(x, 2), round(y, 2)))
+                for part in g.parts:
+                    if part["room"] == here and math.hypot(part["x"] - x, part["y"] - y) < 0.3:
+                        blocked.append((here, part["part"]))
+    check(not blocked, "Pod Bay Doors doorway lanes are clear of props and items on both sides"
+          + (f": {blocked}" if blocked else ""))
+
+    g.room_id = "port_cryo"
+    g.px, g.py = 4.5, 4.0
+    g.visited.add("port_cryo")
+    entered = goto_room(g, rid)
+    left = entered and goto_room(g, "sb_nacelle")
+    check(entered and left, "player can walk from Port Cryo Chamber into Pod Bay Doors and back out")
+
+    errors = []
+    try:
+        g.room_id = rid
+        g.px, g.py = 4.35, 2.65
+        g.reset_doors()
+        g.fade = 0
+        for character in ("archie", "holly"):
+            g.character = character
+            for amount in (0.0, 0.5, 1.0):
+                g.doors_state["N"]["amount"] = amount
+                g.draw()
+        g.state = "map"
+        g.draw()
+        g.state = "play"
+    except Exception as exc:  # noqa: BLE001
+        errors.append(repr(exc))
+    bg, v = g.room_background(rid)
+    check(not errors and bg.get_size() == (G.W, G.H),
+          "Pod Bay Doors renders cleanly for Archie and Holly with its door closed, opening and open"
+          + (f": {errors}" if errors else ""))
+
+    before = (dict(g.fixed), g.score, list(g.inv), g.unlocked)
+    g.px, g.py = 1.45, 1.25
+    hal_prompt = g.prompt()
+    g.action()
+    hal_msg = g.msg
+    g.px, g.py = 4.15, 5.05
+    pod_prompt = g.prompt()
+    g.action()
+    pod_msg = g.msg
+    after = (dict(g.fixed), g.score, list(g.inv), g.unlocked)
+    check("HAL" not in hal_prompt and "computer" in hal_prompt and hal_msg.startswith("HAL:")
+          and "EVA pod" in pod_prompt and pod_msg.startswith("EVA Pod") and before == after,
+          "Pod Bay Doors flavour interactions work without changing progression")
+
+    import numpy as np
+    import podbay
+
+    # outer launch doors: solid sealed panelling, no observation windows / space view
+    room = ship.ROOMS[rid]
+    doors_tex = podbay.launch_doors(room.h - 0.40 - 0.45)
+    tex = pygame.surfarray.array3d(doors_tex.s).astype(np.int16)
+    # the old starfield was near-black blue (5, 8, 24) and the planet was tan/brown
+    tr, tg, tb = tex[..., 0], tex[..., 1], tex[..., 2]
+    space_px = int(((tr < 12) & (tb < 34) & (tb > tr + 8)).sum())
+    planet_px = int(((tb > 60) & (tr - tb > 40) & (tr - tb < 120) & (tg > tb) & (tr > 120)).sum())
+    top, bot = 38, doors_tex.h - 13
+    upper = tex[int(30 * podbay.SS):int((doors_tex.w - 30) * podbay.SS),
+                int((top + 12) * podbay.SS):int((top + 78) * podbay.SS)]
+    lum = upper.mean(axis=2)
+    solid_frac = float((lum > 110).mean())
+    check(space_px == 0 and planet_px == 0 and solid_frac > 0.9,
+          "Pod Bay Doors outer doors have no windows: no starfield or planet pixels, solid panelling "
+          f"where the windows were ({space_px} space, {planet_px} planet pixels, {solid_frac * 100:.0f}% solid)")
+    labels = [n.args[0].value for n in ast.walk(ast.parse(open(os.path.join(HERE, "podbay.py")).read()))
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "text"
+              and n.args and isinstance(n.args[0], ast.Constant)]
+    check("POD BAY DOORS" in labels, "outer launch doors keep the POD BAY DOORS lettering")
+
+    # the wall unit keeps its red eye but carries no HAL 9000 lettering
+    hal_tex = pygame.surfarray.array3d(podbay.hal_panel().s).astype(np.int16)
+    red = int(((hal_tex[..., 0] > 150) & (hal_tex[..., 0] > hal_tex[..., 2] + 80)).sum())
+    src_text = open(os.path.join(HERE, "podbay.py")).read() + open(os.path.join(HERE, "game.py")).read()
+    onscreen = [t for t in labels if "HAL" in t.upper()]
+    check(red > 1500 and not onscreen and "HAL 9000" not in src_text and "Talk to HAL" not in src_text,
+          f"red-glow wall unit has no HAL 9000 text but keeps its red eye ({red} red pixels)")
+
+    # the EVA pod is much bigger (about 1.6x) and its collision footprint grew to match
+    podbay._cache.pop("pod", None)
+    img, ax, ay = podbay._pod_sprite()
+    alpha = pygame.surfarray.array_alpha(img)
+    xs, ys = np.nonzero(alpha > 20)
+    sprite_w = int(xs.max() - xs.min())
+    hx, hy = ship.FOOT["eva_pod"]
+    pod = [p for p in ship.PROPS[rid] if p[0] == "eva_pod"][0]
+    # original pod sprite was 216 px wide; original footprint half extent was 0.86 tiles
+    check(1.55 <= podbay.POD_SCALE <= 2.0 and sprite_w >= 1.55 * 216
+          and hx >= 0.86 * 1.55 and hy >= 0.86 * 1.55,
+          f"EVA pod is much bigger ({sprite_w} px wide vs 216 px before, {sprite_w / 216:.2f}x) "
+          f"with a matching footprint ({hx:.2f} tiles)")
+    inside = [(pod[1] + dx, pod[2] + dy) for dx, dy in ((1.2, 0), (-1.2, 0), (0, 1.2), (0, -1.2), (0.9, 0.9))]
+    outside = [(pod[1] + hx + 0.35, pod[2]), (pod[1], pod[2] + hy + 0.35), (pod[1] + hx + 0.35, pod[2] + hy + 0.35)]
+    check(all(g.blocked(rid, x, y) for x, y in inside) and not any(g.blocked(rid, x, y) for x, y in outside),
+          "player cannot walk through the enlarged EVA pod, and can stand right beside it")
+    clear = True
+    for kind, x, y in ship.PROPS[rid]:
+        if kind == "eva_pod":
+            continue
+        ox, oy = ship.FOOT[kind]
+        if abs(x - pod[1]) < hx + ox + 0.3 and abs(y - pod[2]) < hy + oy + 0.3:
+            clear = False
+    walls_ok = pod[1] - hx > 0.3 and pod[2] + hy < room.h - 0.3 and pod[2] - hy > 0.3 and pod[1] + hx < room.w - 0.3
+    # flood fill of walkable cells from the north doorway reaches every walkable cell
+    step = 0.1
+    n = int(room.w / step)
+    free = {(i, j) for i in range(n) for j in range(int(room.h / step))
+            if not g.blocked(rid, (i + 0.5) * step, (j + 0.5) * step)}
+    da, db = room.door_span("N")
+    frontier = [c for c in free if da + 0.2 < (c[0] + 0.5) * step < db - 0.2 and (c[1] + 0.5) * step < 0.8]
+    seen = set(frontier)
+    while frontier:
+        i, j = frontier.pop()
+        for c in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+            if c in free and c not in seen:
+                seen.add(c)
+                frontier.append(c)
+    check(clear and walls_ok and free and seen == free,
+          f"enlarged EVA pod is clear of the lockers, tanks and walls, and the whole room is walkable "
+          f"from the north doorway ({len(seen)} of {len(free)} cells)")
+    beside = (pod[1] + hx + 0.4, pod[2])
+    g.px, g.py = beside
+    check("EVA pod" in g.prompt(), "enlarged EVA pod can still be inspected from beside it")
+
+    tree = ast.parse(open(os.path.join(HERE, "podbay.py")).read())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    check(imported <= {"math", "os", "numpy", "pygame", "scenery", "__future__"}
+          and "PIL" not in sys.modules,
+          "Pod Bay Doors scenery uses only pygame and numpy (no Pillow)")
+
+
+def hyperdrive_tests(screen):
+    """The Hyper Drive centrepiece is twice its original size and the room stays walkable."""
+    import scenery
+
+    rid = "hyperspace"
+    room = ship.ROOMS[rid]
+    g = G.Game(screen, headless=True)
+    g.reset()
+    g.state = "play"
+    g.aliens = {}
+    g.room_id = rid
+    g.reset_doors()
+    g.fade = 0
+    g.msg_t = 0
+    g.invuln = 0
+    drives = [p for p in ship.PROPS[rid] if p[0] == "hyperdrive"]
+    check(len(drives) == 1 and not any(p[0] == "drive_core" for p in ship.PROPS[rid]),
+          "Hyper Drive has one enlarged centrepiece")
+    if len(drives) != 1:
+        return
+    _, x, y = drives[0]
+    hx, hy = ship.FOOT["hyperdrive"]
+    _, v = g.room_background(rid)
+
+    drawn = []
+    real_blit = g.blit_bottom
+
+    def record_blit(img, sx, sy, lift=0):
+        drawn.append((img, sx, sy, lift))
+        return real_blit(img, sx, sy, lift)
+
+    g.blit_bottom = record_blit
+    g.draw_prop(v, "hyperdrive", x, y, 0.0)
+    big = drawn[-1]
+    g.draw_prop(v, "drive_core", x, y, 0.0)
+    small = drawn[-1]
+    del g.blit_bottom
+    bw, bh = big[0].get_size()
+    sw, sh = small[0].get_size()
+    k = ship.HYPERDRIVE_SCALE
+    check(1.6 <= k <= 2.0 and abs(bw / sw - k) < 0.02 and abs(bh / sh - k) < 0.02
+          and abs(hx - 0.8 * k) < 1e-6 and abs(hy - 0.8 * k) < 1e-6,
+          f"hyperdrive sprite and collision grew together ({sw}x{sh} to {bw}x{bh} px, "
+          f"footprint {2 * hx:.1f} x {2 * hy:.1f} tiles)")
+    top = big[2] - bh
+    bottom = big[2]
+    check(top >= G.TOP_H and bottom <= G.H - G.BOTTOM_H
+          and big[1] - bw / 2 >= 0 and big[1] + bw / 2 <= G.W,
+          f"enlarged hyperdrive fits between the HUD and the bottom bar (top {top:.0f}, bottom {bottom:.0f})")
+    check(ship.FOOT["drive_core"] == (0.8, 0.8)
+          and ("drive_core", 1.6, 1.8) in ship.PROPS["reactor"] and (sw, sh) == (122, 210),
+          "Reactor Core keeps its original smaller drive")
+
+    # floor markings, glow and animated ring all scale with the drive
+    pulses = []
+    real_glow, real_ellipse = scenery.glow_blob, scenery.deck_ellipse
+    try:
+        scenery.glow_blob = lambda s, vv, gx, gy, r, col, alpha, z=0.0: pulses.append(("glow", gx, gy, r))
+        scenery.deck_ellipse = lambda s, vv, gx, gy, r, col, width=0, **kw: pulses.append(("ring", gx, gy, r))
+        for t in (0.0, math.pi / 4.8):
+            g.draw_core_pulse(v, rid, t)
+        hyper_pulses = list(pulses)
+        pulses.clear()
+        g.draw_core_pulse(v, "reactor", 0.0)
+        reactor_pulses = list(pulses)
+    finally:
+        scenery.glow_blob, scenery.deck_ellipse = real_glow, real_ellipse
+    expected = [1.5 * k, (1.0 + 0.125) * k]
+    scaled = (len(hyper_pulses) == 4
+              and all(abs(p[1] - x) < 1e-6 and abs(p[2] - y) < 1e-6 for p in hyper_pulses)
+              and abs(hyper_pulses[0][3] - expected[0]) < 1e-6
+              and abs(hyper_pulses[1][3] - expected[1]) < 1e-6
+              and abs(hyper_pulses[3][3] - 1.25 * k) < 1e-6
+              and reactor_pulses and abs(reactor_pulses[0][3] - 1.5) < 1e-6)
+    check(scaled, "hyperdrive glow and pulsing ring are centred on it and scaled to match")
+
+    pad = pygame.Surface((G.W, G.H), pygame.SRCALPHA)
+    scenery.draw_decal(pad, v, "drive_pad", x, y)
+    bounds = pad.get_bounding_rect()
+    check(ship.DECALS[rid] == [("drive_pad", x, y)]
+          and abs(bounds.width - 3.6 * k * G.TILE_W) < 8
+          and x - 1.8 * k >= 0 and x + 1.8 * k <= room.w
+          and y - 1.8 * k >= 0 and y + 1.8 * k <= room.h,
+          f"hyperdrive floor pad is scaled and stays inside the room ({bounds.width} px wide)")
+
+    inside = [(x, y)]
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        inside += [(x + dx * 1.2, y + dy * 1.2),
+                   (x + dx * (hx - 0.02), y + dy * (hy - 0.02))]
+    sides = {
+        "E": (x + hx + G.PLAYER_R + 0.05, y),
+        "W": (x - hx - G.PLAYER_R - 0.05, y),
+        "S": (x, y + hy + G.PLAYER_R + 0.05),
+        "N": (x, y - hy - G.PLAYER_R - 0.05),
+    }
+    check(all(g.blocked(rid, px, py) for px, py in inside)
+          and not any(g.blocked(rid, *p) for p in sides.values()),
+          "enlarged hyperdrive blocks its whole footprint, and the player can stand beside all four sides")
+
+    overlaps = []
+    solids = g.solids(rid)
+    drive_solid = (x, y, hx, hy)
+    for i, a in enumerate(solids):
+        if a == drive_solid:
+            continue
+        if abs(a[0] - x) < hx + a[2] + 2 * G.PLAYER_R and abs(a[1] - y) < hy + a[3] + 2 * G.PLAYER_R:
+            overlaps.append(a)
+    for sx, sy, _ in ship.SPARKS.get(rid, []):
+        if abs(sx - x) < hx + 0.55 and abs(sy - y) < hy + 0.55:
+            overlaps.append(("spark", sx, sy))
+    check(not overlaps and x - hx > 0.3 and y - hy > 0.3
+          and x + hx < room.w - 0.3 and y + hy < room.h - 0.3,
+          "enlarged hyperdrive leaves walking room around other props, the repair console, sparks and walls"
+          + (f": {overlaps}" if overlaps else ""))
+
+    step_size = 0.1
+    point = lambda c: ((c[0] + 0.5) * step_size, (c[1] + 0.5) * step_size)
+    free = {(i, j) for i in range(round(room.w / step_size)) for j in range(round(room.h / step_size))
+            if not g.blocked(rid, *point((i, j)))}
+    safe = {c for c in free if all(math.hypot(point(c)[0] - sx, point(c)[1] - sy) >= 0.55
+                                   for sx, sy, _ in ship.SPARKS.get(rid, []))}
+
+    def flood(cells, starts):
+        seen = set(starts)
+        q = deque(starts)
+        while q:
+            i, j = q.popleft()
+            for c in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+                if c in cells and c not in seen:
+                    seen.add(c)
+                    q.append(c)
+        return seen
+
+    for side in room.doors:
+        a, b = room.door_span(side)
+        lane = []
+        for i in range(9):
+            along = a + 0.3 + (b - a - 0.6) * i / 8
+            for j in range(9):
+                depth = 0.4 + j * 0.2
+                lane.append({"N": (along, depth), "S": (along, room.h - depth),
+                             "W": (depth, along), "E": (room.w - depth, along)}[side])
+        ax, ay = g.arrival_point(room, side)
+        check(not any(g.blocked(rid, *p) for p in lane) and not g.blocked(rid, ax, ay),
+              f"Hyper Drive {side} doorway and arrival point are clear")
+
+        def near_door(c):
+            px, py = point(c)
+            along, depth = {"N": (px, py), "S": (px, room.h - py),
+                            "W": (py, px), "E": (py, room.w - px)}[side]
+            return a + 0.2 < along < b - 0.2 and depth < 0.8
+
+        seen = flood(free, [c for c in free if near_door(c)])
+        check(bool(seen) and seen == free,
+              f"flood fill from Hyper Drive {side} doorway reaches every walkable cell "
+              f"({len(seen)} of {len(free)} cells)")
+        reachable = [point(c) for c in flood(safe, [c for c in safe if near_door(c)])]
+
+        def any_near(tx, ty, radius):
+            return any(math.hypot(px - tx, py - ty) < radius for px, py in reachable)
+
+        missing = []
+        for other in room.doors:
+            ox, oy = g.arrival_point(room, other)
+            if not any_near(ox, oy, 0.15):
+                missing.append(("door", other))
+        for label, p in sides.items():
+            if not any_near(p[0], p[1], 0.15):
+                missing.append(("hyperdrive side", label))
+        for kind, px, py in ship.PROPS[rid]:
+            phx, phy = ship.FOOT[kind]
+            if not any(abs(rx - px) < phx + 0.6 and abs(ry - py) < phy + 0.6 for rx, ry in reachable):
+                missing.append(("prop", kind))
+        for sid, s in ship.SYSTEMS.items():
+            if s["room"] != rid:
+                continue
+            found = False
+            for px, py in reachable:
+                if math.hypot(px - s["pos"][0], py - s["pos"][1]) < 1.45:
+                    g.px, g.py = px, py
+                    if g.near_system() == sid and s["name"] in g.prompt():
+                        found = True
+                        break
+            if not found:
+                missing.append(("repair", sid))
+        for p in g.parts:
+            if p["room"] == rid and not p["taken"]:
+                if g.blocked(rid, p["x"], p["y"], 0.0) or not any_near(p["x"], p["y"], 0.3):
+                    missing.append(("part", p["part"]))
+        check(not missing,
+              f"from Hyper Drive {side} doorway, every prop side, repair prompt and pickup is safely reachable"
+              + (f": {missing}" if missing else ""))
+
+        # exercise the actual repair from a reachable spot
+        target = next(((px, py) for px, py in reachable
+                       if math.hypot(px - ship.SYSTEMS["hyper_coil"]["pos"][0],
+                                     py - ship.SYSTEMS["hyper_coil"]["pos"][1]) < 1.2), None)
+        repaired = False
+        if target is not None:
+            g.px, g.py = target
+            part = next(p for p in g.parts if p["part"] == "optical_core")
+            g.inv = [part]
+            part["taken"] = True
+            prompt = g.prompt()
+            g.action()
+            repaired = "Hyperspace Coil" in prompt and g.fixed["hyper_coil"]
+        check(repaired, f"Hyperspace Coil can be repaired after walking in through the {side} doorway")
+
+    # the big drive hides a player behind it, but not one standing in front
+    import numpy as np
+    g.effects.clear()
+    g.popups.clear()
+    g.msg_t = 0
+    g.invuln = 0
+
+    def visibility(px, py):
+        g.px, g.py = px, py
+
+        def render(player=True, occlusion=True):
+            try:
+                if not player:
+                    g.draw_player = lambda vv: None
+                if not occlusion:
+                    g.occlude_player_with_hyperdrive = lambda vv: None
+                g.draw()
+                return pygame.surfarray.array3d(screen).astype(np.int32)
+            finally:
+                for name in ("draw_player", "occlude_player_with_hyperdrive"):
+                    g.__dict__.pop(name, None)
+
+        actual = render()
+        unoccluded = render(occlusion=False)
+        empty = render(player=False, occlusion=False)
+        return (float(np.abs(actual - empty).sum()),
+                float(np.abs(unoccluded - empty).sum()),
+                bool(np.array_equal(actual, unoccluded)))
+
+    behind, behind_raw, _ = visibility(2.0, 2.0)
+    front, _, front_unchanged = visibility(4.4, 6.05)
+    check(behind_raw > 0 and behind < behind_raw * 0.5 and front > 0 and front_unchanged,
+          "hyperdrive hides a player behind it and leaves a player in front visible "
+          f"(behind: {behind / max(1.0, behind_raw) * 100:.0f}% of the unoccluded contrast)")
+
 
 def tubing_tests(screen):
     """Ribbed white docking tunnel behind the back-wall blast doors (N / W): hidden while a
@@ -1609,6 +2032,116 @@ def tubing_tests(screen):
     print(f"      frame draw with every door open: {dt_on * 1000:.1f} ms with tubing, "
           f"{dt_off * 1000:.1f} ms without (this box)")
     check(dt_on < 0.05, f"frame draw stays fast with the cached tubing ({dt_on * 1000:.1f} ms)")
+
+def royal_tests(screen):
+    """Royal warrant touches: Union Jacks on the back walls and the portrait of HM King George VII."""
+    import royal
+
+    rooms = [f[0] for f in royal.FLAGS]
+    check(3 <= len(royal.FLAGS) <= 5, f"a handful of Union Jacks are displayed ({len(royal.FLAGS)}: {', '.join(rooms)})")
+    check(len(set(rooms)) == len(rooms) and all(r in ship.ROOMS for r in rooms),
+          "each Union Jack hangs in a different real room")
+    check(all(f[1] in ("N", "W") for f in royal.FLAGS) and royal.PORTRAIT[1] in ("N", "W"),
+          "flags and portrait are on the back walls (north-east or north-west) facing the camera")
+    check(royal.PLAQUE_TEXT == "HM King George VII", f"portrait plaque reads {royal.PLAQUE_TEXT!r}")
+    try:
+        pic = pygame.image.load(royal.PORTRAIT_PATH)
+        loaded = pic.get_width() > 0 and pic.get_height() > pic.get_width()
+    except Exception as exc:  # noqa: BLE001
+        loaded = False
+        print("      portrait load error:", exc)
+    check(loaded and royal.PORTRAIT_PATH.endswith(".png"), "royal portrait PNG asset loads")
+    tex, tiles, th = royal.portrait_texture()
+    check(tex.get_width() > 0 and royal.PORTRAIT[0] in ship.ROOMS,
+          f"gilt-framed portrait with plaque is built for {ship.ROOMS[royal.PORTRAIT[0]].name}")
+
+    # Union Jack geometry: 1:2, and the counterchanged saltires match the official construction.
+    uj = royal.union_jack_surface(600, 300)
+    check(uj.get_width() == 2 * uj.get_height(), "Union Jack is drawn in the 1:2 naval proportion")
+
+    def near(c, ref, tol=40):
+        return sum(abs(c[i] - ref[i]) for i in range(3)) <= tol
+
+    # Sample points in flag units (60 x 30). Top-left arm: broad white above the red, thin white below.
+    def at(fx, fy):
+        return uj.get_at((int(fx * 10), int(fy * 10)))
+
+    # Top-left arm at x = 10: broad white (y 2-5), red (5-7.5), thin white (7.5-8.2), blue.
+    # Top-right arm at x = 50: thin white, red (2.8-5), broad white (5-8.2), blue.
+    ok = (near(at(10.0, 3.0), royal.UJ_WHITE) and near(at(10.0, 6.0), royal.UJ_RED)
+          and near(at(10.0, 7.8), royal.UJ_WHITE) and near(at(10.0, 8.6), royal.UJ_BLUE)
+          and near(at(50.0, 1.0), royal.UJ_BLUE) and near(at(50.0, 4.0), royal.UJ_RED)
+          and near(at(50.0, 6.5), royal.UJ_WHITE)
+          and near(at(30.0, 15.0), royal.UJ_RED) and near(at(8.0, 9.5), royal.UJ_WHITE)
+          and near(at(8.0, 14.0), royal.UJ_RED)
+          and near(at(2.0, 8.0), royal.UJ_BLUE))
+    check(ok, "Union Jack has the offset red St Patrick saltire, white fimbriation and red St George cross")
+
+    # Nothing overlaps a doorway or its frame, and decorations stay on their wall.
+    bad = []
+    for rid in ship.ROOMS:
+        room = ship.ROOMS[rid]
+        for d in royal.decorations(rid):
+            length = room.w if d["side"] == "N" else room.h
+            a, b = d["span"]
+            if a < 0.1 or b > length - 0.1:
+                bad.append((rid, d["kind"], "off wall"))
+            if d["side"] in room.doors:
+                da, db = room.door_span(d["side"])
+                if a < db + 0.35 and b > da - 0.35:
+                    bad.append((rid, d["kind"], "doorway"))
+            if d["z"][0] < 0 or d["z"][1] > G.WALL_H:
+                bad.append((rid, d["kind"], "off wall vertically"))
+    check(not bad, "royal decorations stay on their walls, clear of every doorway and door frame"
+          + (f": {bad}" if bad else ""))
+
+    # Decorations are flat on the walls: collision, doorway lanes and interactions are unchanged.
+    g = G.Game(screen, headless=True)
+    g.reset()
+    g.state = "play"
+    blocked = []
+    for rid in set(rooms) | {royal.PORTRAIT[0]}:
+        room = ship.ROOMS[rid]
+        for side in room.doors:
+            a, b = room.door_span(side)
+            for i in range(7):
+                along = a + 0.3 + (b - a - 0.6) * i / 6
+                for depth in (0.45, 0.7):
+                    if side == "N":
+                        x, y = along, depth
+                    elif side == "S":
+                        x, y = along, room.h - depth
+                    elif side == "W":
+                        x, y = depth, along
+                    else:
+                        x, y = room.w - depth, along
+                    if g.blocked(rid, x, y):
+                        blocked.append((rid, side, round(x, 2), round(y, 2)))
+    check(not blocked, "doorway lanes in the decorated rooms are still clear"
+          + (f": {blocked}" if blocked else ""))
+    part = next((p for p in g.parts if p["room"] == "captains" and not p.get("taken")), None)
+    if part is not None:
+        g.room_id = "captains"
+        g.px, g.py = part["x"] + 0.5, part["y"] + 0.3
+        check(g.near_part() is not None, "the Circuit Board in the Captain's Ready Room can still be picked up")
+    g.room_id = "bridge"
+    hx, hy = ship.PROPS["bridge"][0][1:]
+    g.px, g.py = hx, hy + 0.6
+    check(g.near_helm(), "the Hyperspace Helm on the Bridge can still be used")
+
+    # The decorated rooms render.
+    errors = []
+    for rid in sorted(set(rooms) | {royal.PORTRAIT[0]}):
+        try:
+            g.room_id = rid
+            r = ship.ROOMS[rid]
+            g.px, g.py = r.w / 2, r.h / 2
+            g.room_cache.clear()
+            g.draw()
+        except Exception as exc:  # noqa: BLE001
+            errors.append((rid, repr(exc)))
+    check(not errors, "decorated rooms render cleanly" + (f": {errors}" if errors else ""))
+
 
 
     print()

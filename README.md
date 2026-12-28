@@ -45,7 +45,7 @@ High scores are saved in ~/.hms_st_herbert/scores.json, outside the game folder,
 
 ## The ship
 
-41 rooms laid out as a starship: the Bridge at the bow, the Sensor Dome, Astrogation and the Captain's Ready Room, the wide midships with the Port and Starboard Cryo Chambers and airlocks, the Computer Core, Comms, Medbay, Crew Quarters, Galley and Cargo Bay, narrow Jefferies tubes and maintenance conduits, a waist, and aft the twin nacelles, Reactor Core, Main Engineering, Robotics Bay and the Hyperspace Drive Chamber.
+42 rooms laid out as a starship: the Bridge at the bow, the Sensor Dome, Astrogation and the Captain's Ready Room, the wide midships with the Port and Starboard Cryo Chambers and airlocks, the Computer Core, Comms, Medbay, Crew Quarters, Galley and Cargo Bay, narrow Jefferies tubes and maintenance conduits, a waist, and aft the twin nacelles, Reactor Core, Main Engineering, Robotics Bay, the Hyperspace Drive Chamber and Pod Bay Doors.
 
 - The cryo countdown shows the crew temperature and the time left. Repairing the Cryo Life-Support Computer slows the thaw.
 - You have 5 hearts. Aliens (conduit crabs, jelly-spores and star-gremlins) and sparking floor conduits cost a heart. The Medbay restores your hearts.

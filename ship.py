@@ -34,6 +34,7 @@ STYLES = {
     "nacelle":  dict(f1=(62, 58, 84), f2=(52, 48, 72), wall=(66, 60, 90), trim=(180, 120, 255), accent=(200, 140, 255), kind="nacelle"),
     "engineer": dict(f1=(80, 76, 70), f2=(68, 64, 60), wall=(86, 80, 72), trim=(255, 150, 60), accent=(255, 170, 80), kind="engineer"),
     "reactor":  dict(f1=(58, 66, 70), f2=(48, 56, 60), wall=(60, 70, 76), trim=(120, 255, 200), accent=(140, 255, 210), kind="reactor"),
+    "podbay":   dict(f1=(70, 76, 88), f2=(58, 64, 76), wall=(100, 108, 124), trim=(240, 196, 70), accent=(255, 208, 90), kind="airlock"),
     "drive":    dict(f1=(54, 50, 84), f2=(44, 42, 72), wall=(58, 52, 92), trim=(170, 130, 255), accent=(190, 150, 255), kind="drive"),
 }
 
@@ -82,6 +83,7 @@ ROOM_DEFS = {
     "reactor":           ("Reactor Core",               (3, 9), (7, 7), "reactor"),
     "hyperspace":        ("Hyperspace Drive Chamber",   (4, 9), (8, 8), "drive"),
     "aft_store":         ("Aft Engineering Store",      (5, 9), (7, 6), "cargo"),
+    "pod_bay_doors":     ("Pod Bay Doors",              (6, 9), (8, 8), "podbay"),
 }
 
 # Explicit links (room, side). Every adjacency we want joined is listed once.
@@ -103,6 +105,7 @@ LINKS = [
     ("port_stabiliser", "E"), ("port_nacelle", "E"), ("coolant", "E"), ("engineering", "E"),
     ("robotics", "E"), ("sb_nacelle", "E"),
     ("port_nacelle", "S"), ("coolant", "S"), ("engineering", "S"), ("robotics", "S"),
+    ("sb_nacelle", "S"),
 ]
 
 # A sealed maintenance bulkhead: opened when the repaired Spine robot unlocks it.
@@ -209,10 +212,13 @@ PROPS = {
     "sb_stabiliser": [("plasma_coil", 6.0, 5.8), ("coolant_tank", 1.1, 1.0), ("pipe_junction", 1.1, 5.9)],
     "battery": [("battery_y", 0.55, 1.2), ("battery_y", 0.55, 4.8), ("battery_x", 4.6, 0.55)],
     "reactor": [("drive_core", 1.6, 1.8), ("pylon", 5.6, 5.6), ("pylon", 1.4, 5.6), ("coolant_tank", 6.1, 3.4)],
-    "hyperspace": [("drive_core", 3.8, 2.2), ("drive_pylon", 1.2, 5.8), ("drive_pylon", 6.8, 5.8),
+    "hyperspace": [("hyperdrive", 4.0, 4.0), ("drive_pylon", 1.2, 5.8), ("drive_pylon", 6.8, 5.8),
                    ("plasma_coil", 1.0, 1.0)],
     "aft_store": [("crate", 1.3, 4.6), ("crate", 5.6, 1.3), ("cargo_stack", 1.2, 1.2),
                   ("cargo_stack_blue", 5.7, 4.7), ("barrel", 3.4, 5.1)],
+    "pod_bay_doors": [("eva_pod", 2.75, 5.05), ("suit_locker", 6.10, 0.62),
+                      ("suit_locker", 7.20, 0.62), ("coolant_tank", 7.10, 3.05),
+                      ("coolant_tank", 7.10, 4.15)],
     "port_tube": [("pipe_junction", 0.8, 6.9)],
     "starboard_tube": [("pipe_junction", 4.2, 6.9)],
     "port_conduit": [("barrel", 0.8, 5.9)],
@@ -222,7 +228,7 @@ PROPS = {
 # Flat deck markings: room -> [(type, x, y)]. Painted on the deck, never solid.
 DECALS = {
     "reactor": [("reactor_pad", 3.5, 3.6)],
-    "hyperspace": [("drive_pad", 3.8, 3.4)],
+    "hyperspace": [("drive_pad", 4.0, 4.0)],
     "port_airlock": [("airlock_hatch", 3.0, 3.0)],
     "starboard_airlock": [("airlock_hatch", 3.0, 3.0)],
     "cargo": [("cargo_zone", 4.6, 2.2)],
@@ -232,6 +238,7 @@ DECALS = {
     "forward_spine": [("walk_x", 4.0, 3.0)],
     "aft_spine": [("walk_y", 3.5, 3.5)],
     "coolant": [("walk_x", 3.5, 3.5)],
+    "pod_bay_doors": [("pod_launch", 2.75, 5.05)],
 }
 
 FOOT = {  # half extents (hx, hy) of solid props
@@ -243,8 +250,13 @@ FOOT = {  # half extents (hx, hy) of solid props
     "cargo_stack": (0.52, 0.52), "cargo_stack_blue": (0.52, 0.52), "barrel": (0.36, 0.36),
     "coolant_tank": (0.48, 0.48), "plasma_coil": (0.44, 0.44), "battery_x": (0.88, 0.38), "battery_y": (0.38, 0.88),
     "pylon": (0.28, 0.28), "drive_pylon": (0.28, 0.28), "suit_locker": (0.48, 0.36), "pipe_junction": (0.44, 0.38),
+    "eva_pod": (1.38, 1.38),   # 0.86 x POD_SCALE 1.6
     "sensor_dish": (0.42, 0.42), "robot_pod": (0.46, 0.38), "plant": (0.26, 0.26),
 }
+
+# The Hyperspace Drive Chamber's centrepiece. Reactor Core keeps the smaller drive_core.
+HYPERDRIVE_SCALE = 2.0
+FOOT["hyperdrive"] = (FOOT["drive_core"][0] * HYPERDRIVE_SCALE, FOOT["drive_core"][1] * HYPERDRIVE_SCALE)
 
 # Aliens: room -> [(species, x, y)]
 ALIENS = {
@@ -280,9 +292,9 @@ ALIENS = {
 # Sparking floor hazards: room -> [(x, y, electronics id that calms it)]
 SPARKS = {
     "port_nacelle": [(3.5, 4.6, "port_relay")],
-    "sb_nacelle": [(3.5, 5.4, "sb_relay")],
+    "sb_nacelle": [(3.5, 4.6, "sb_relay")],   # mirrors Port Nacelle, clear of the Pod Bay Doors entrance
     "sb_conduit": [(4.0, 3.5, "junction_box")],
-    "hyperspace": [(4.0, 6.0, "hyper_coil")],
+    "hyperspace": [(4.0, 7.0, "hyper_coil")],
     "port_plasma": [(4.7, 3.4, "port_relay")],
 }
 

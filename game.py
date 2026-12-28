@@ -23,6 +23,8 @@ from audio import Sounds
 import doors
 import floors
 import bridge
+import podbay
+import royal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPRITE_DIR = os.path.join(HERE, "assets", "sprites")
@@ -100,6 +102,7 @@ MAP_SHORT = {
     "port_nacelle": "Port Nacelle", "coolant": "Coolant", "engineering": "Eng.", "robotics": "Robot Bay",
     "sb_nacelle": "Stbd Nacelle", "sb_stabiliser": "Stbd Stab.", "battery": "Battery Room",
     "reactor": "Reactor Core", "hyperspace": "Hyper Drive", "aft_store": "Aft Store",
+    "pod_bay_doors": "Pod Bay Doors",
 }
 
 
@@ -638,6 +641,17 @@ class Game:
         hx, hy = ship.PROPS["bridge"][0][1:]
         return math.hypot(self.px - hx, self.py - (hy + 0.6)) < 1.9
 
+    def near_pod_flavour(self):
+        """Optional scenery inspections in Pod Bay Doors; never affect progression."""
+        if self.room_id != "pod_bay_doors":
+            return None
+        if math.hypot(self.px - podbay.HAL_X, self.py - 0.65) < 1.35:
+            return "hal"
+        for kind, x, y in ship.PROPS.get(self.room_id, []):
+            if kind == "eva_pod" and math.hypot(self.px - x, self.py - y) < 2.05 * podbay.POD_SCALE:
+                return "pod"
+        return None
+
     def action(self):
         p = self.near_part()
         if p is not None:
@@ -700,6 +714,22 @@ class Game:
                 self.snd.play("deny")
                 self.say(f"Hyperspace helm offline: {missing}.", 3.0)
             return
+        # Carrying a part keeps the normal drop action available everywhere.
+        flavour = self.near_pod_flavour() if not self.inv else None
+        if flavour == "hal":
+            lines = (
+                "HAL: I'm sorry, but I'm afraid I can't open the pod bay doors.",
+                "HAL: The outer doors are sealed for your safety. Shall I sing you Daisy?",
+                "HAL: All pod bay systems are perfectly normal. Probably.",
+            )
+            n = getattr(self, "hal_talks", 0)
+            self.hal_talks = n + 1
+            self.snd.play("select")
+            self.say(lines[n % len(lines)], 3.8)
+            return
+        if flavour == "pod":
+            self.say("EVA Pod 01 is docked in its launch cradle. Please keep your arms inside the sphere.", 3.2)
+            return
         if self.inv:
             it = self.inv.pop()
             # drop in front if free, else at feet
@@ -733,6 +763,11 @@ class Game:
             if self.all_online():
                 return f"[{self.btn('X', 'SPACE')}] ENGAGE HYPERSPACE!"
             return "Hyperspace Helm - offline until all systems are repaired"
+        flavour = self.near_pod_flavour() if not self.inv else None
+        if flavour == "hal":
+            return f"[{self.btn('X', 'SPACE')}] Talk to the red-eyed computer"
+        if flavour == "pod":
+            return f"[{self.btn('X', 'SPACE')}] Inspect EVA pod"
         if self.inv:
             return f"[{self.btn('X', 'SPACE')}] Drop {ship.PART_NAMES[self.inv[-1]['part']]}"
         return ""
@@ -1328,10 +1363,14 @@ class Game:
             bridge.draw_bow_conduits(surf, v, room)
             bridge.draw_slabs(surf, v, room, st)
             bridge.draw_background(self, surf, v, room, st)
+            royal.draw_walls(surf, v, rid)
         else:
             # walls: north (y=0) and west (x=0)
             self.draw_wall(surf, v, room, "N", st)
             self.draw_wall(surf, v, room, "W", st)
+            if rid == "pod_bay_doors":
+                podbay.draw_walls(surf, v, room)
+            royal.draw_walls(surf, v, rid)
         self.room_cache[key] = (surf, v)
         return surf, v
 
@@ -1670,9 +1709,15 @@ class Game:
             self.draw_viewport_stars(v, room, t)
         if rid in ("reactor", "hyperspace"):
             self.draw_core_pulse(v, rid, t)
+        if rid == "pod_bay_doors":
+            podbay.draw_live(self.screen, v, room, t)
         items = []   # (depth, fn)
         for kind, x, y in ship.PROPS.get(rid, []):
-            items.append((x + y + (0.8 if kind in ("drive_core",) else 0.4), lambda k=kind, x=x, y=y: self.draw_prop(v, k, x, y, t)))
+            if kind == "hyperdrive":
+                depth = x + y + ship.FOOT[kind][0]
+            else:
+                depth = x + y + (0.8 if kind in ("drive_core",) else 0.4)
+            items.append((depth, lambda k=kind, x=x, y=y: self.draw_prop(v, k, x, y, t)))
         for sid, s in ship.SYSTEMS.items():
             if s["room"] != rid:
                 continue
@@ -1693,6 +1738,8 @@ class Game:
         blink_player = blink
         if not blink_player:
             self.draw_player(v)
+            if rid == "hyperspace":
+                self.occlude_player_with_hyperdrive(v)
         # front-wall blast doors sit on the near edges; drawn after the props and the
         # player so the character is seen through the translucent near-side doors, like
         # foreground walls in an isometric view. Effects, popups, prompts, the HUD and
@@ -1776,9 +1823,10 @@ class Game:
                 continue
             col = (90, 255, 210) if kind == "reactor_pad" else (190, 140, 255)
             pulse = 0.5 + 0.5 * math.sin(t * 2.4)
-            scenery.glow_blob(self.screen, v, x, y, 1.5, col, int(30 + 40 * pulse))
-            r = 1.0 + 0.25 * pulse
-            scenery.deck_ellipse(self.screen, v, x, y, r, col, 2)
+            k = ship.HYPERDRIVE_SCALE if kind == "drive_pad" else 1.0
+            scenery.glow_blob(self.screen, v, x, y, 1.5 * k, col, int(30 + 40 * pulse))
+            r = (1.0 + 0.25 * pulse) * k
+            scenery.deck_ellipse(self.screen, v, x, y, r, col, round(2 * k))
 
     def shadow(self, v, x, y, rx, ry=None, alpha=110):
         ry = ry or rx * 0.5
@@ -1824,7 +1872,12 @@ class Game:
             img = self.art.spr["console_online"]
             self.shadow(v, x, y, 36)
             self.blit_bottom(img, sx, sy + 6)
-        elif kind in scenery.PROPS:
+        elif kind == "hyperdrive":
+            k = ship.HYPERDRIVE_SCALE
+            img = self.hyperdrive_image()
+            self.shadow(v, x, y, img.get_width() * 0.45)
+            self.blit_bottom(img, sx, sy + 6 * k)
+        elif kind in scenery.PROPS or kind == "eva_pod":
             scenery.draw_prop(self.screen, v, kind, x, y, t)
         else:
             img = self.art.spr.get(kind)
@@ -1832,6 +1885,40 @@ class Game:
                 return
             self.shadow(v, x, y, img.get_width() * 0.45)
             self.blit_bottom(img, sx, sy + 6)
+
+    def hyperdrive_image(self):
+        img = self.__dict__.get("_hyperdrive_img")
+        if img is None:
+            src = self.art.spr["drive_core"]
+            k = ship.HYPERDRIVE_SCALE
+            img = pygame.transform.smoothscale(src, (round(src.get_width() * k), round(src.get_height() * k)))
+            self._hyperdrive_img = img
+        return img
+
+    def occlude_player_with_hyperdrive(self, v):
+        """The enlarged hyperdrive hides a player walking behind it, leaving a faint outline."""
+        for kind, x, y in ship.PROPS.get(self.room_id, []):
+            if kind != "hyperdrive":
+                continue
+            hx, hy = ship.FOOT[kind]
+            if self.px >= x + hx or self.py >= y + hy:
+                continue
+            frame = int(self.walk_phase * 8) % 8 if self.walking else None
+            player, (ax, ay) = self.art.char(self.character, self.facing, frame)
+            psx, psy = v.p(self.px, self.py)
+            prect = player.get_rect(topleft=(round(psx - ax), round(psy - ay)))
+            # include the player's shadow
+            area = prect.inflate(12, 12).union(pygame.Rect(round(psx - 24), round(psy - 12), 48, 26))
+            img = self.hyperdrive_image()
+            sx, sy = v.p(x, y)
+            dpos = (round(sx - img.get_width() / 2), round(sy + 6 * ship.HYPERDRIVE_SCALE - img.get_height()))
+            old_clip = self.screen.get_clip()
+            self.screen.set_clip(area.clip(old_clip))
+            self.screen.blit(img, dpos)
+            ghost = player.copy()
+            ghost.set_alpha(70)
+            self.screen.blit(ghost, prect)
+            self.screen.set_clip(old_clip)
 
     def draw_system(self, v, sid, x, y, t):
         s = ship.SYSTEMS[sid]
