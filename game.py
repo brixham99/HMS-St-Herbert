@@ -17,6 +17,8 @@ import pygame
 
 import ship
 import scenery
+import pads
+import screenfit
 from audio import Sounds
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -271,6 +273,11 @@ class Game:
         self.direct = False
         self.scores = self.load_scores()
         self.room_cache = {}
+        self.pads = None               # pads.Pads, set by main(); tests may attach synthetic pads
+        self.zenstation = os.environ.get("ZENSTATION", "").strip() == "1"
+        self._menu_repeat = pads.MenuRepeat()
+        self._pad_ctx = None
+        self.name_cursor = 0
         self.stars = [(self.rng.randrange(W), self.rng.randrange(H), self.rng.uniform(0.3, 1.0)) for _ in range(220)]
         self.reset()
 
@@ -552,7 +559,7 @@ class Game:
         if p is not None:
             if len(self.inv) >= CARRY_MAX:
                 self.snd.play("deny")
-                self.say(f"You can only carry {CARRY_MAX} parts. Drop one first (Space away from parts).", 2.6)
+                self.say(f"You can only carry {CARRY_MAX} parts. Drop one first ({self.btn('X', 'Space')} away from parts).", 2.6)
                 return
             p["taken"] = True
             self.inv.append(p)
@@ -625,7 +632,7 @@ class Game:
     def prompt(self):
         p = self.near_part()
         if p is not None:
-            return f"[SPACE] Pick up {ship.PART_NAMES[p['part']]}"
+            return f"[{self.btn('X', 'SPACE')}] Pick up {ship.PART_NAMES[p['part']]}"
         sid = self.near_system()
         if sid is not None:
             s = ship.SYSTEMS[sid]
@@ -634,20 +641,20 @@ class Game:
             need = s["part"]
             if any(it["part"] == need for it in self.inv):
                 verb = "Repair" if s["kind"] == "robot" else "Fit"
-                return f"[SPACE] {verb} {s['name']} with the {ship.PART_NAMES[need]}"
+                return f"[{self.btn('X', 'SPACE')}] {verb} {s['name']} with the {ship.PART_NAMES[need]}"
             verb = "Repair" if s["kind"] == "robot" else "Fit"
             state = "broken" if s["kind"] == "robot" else "offline"
             return f"{s['name']} {state} - Needs {ship.PART_NAMES[need]}"
         if self.near_helm():
             if self.all_online():
-                return "[SPACE] ENGAGE HYPERSPACE!"
+                return f"[{self.btn('X', 'SPACE')}] ENGAGE HYPERSPACE!"
             return "Hyperspace Helm - offline until all systems are repaired"
         if self.inv:
-            return f"[SPACE] Drop {ship.PART_NAMES[self.inv[-1]['part']]}"
+            return f"[{self.btn('X', 'SPACE')}] Drop {ship.PART_NAMES[self.inv[-1]['part']]}"
         return ""
 
     # ---------------------------------------------------------------- update
-    def update(self, dt, keys=None):
+    def update(self, dt, keys=None, pad_move=None):
         self.title_t += dt
         if self.state == "victory_anim":
             self.victory_t += dt
@@ -691,7 +698,7 @@ class Game:
 
         if keys is None:
             keys = pygame.key.get_pressed()
-        self.move(dt, keys)
+        self.move(dt, keys, pad_move)
 
         for a in self.aliens.get(self.room_id, []):
             a.update(dt, self, self.room_id)
@@ -723,19 +730,36 @@ class Game:
                 self.say("Medbay restored all your hearts!", 2.4)
                 self.popup("Hearts restored", (255, 120, 140))
 
-    def move(self, dt, keys):
+    def move(self, dt, keys, pad_move=None):
         dx = dy = 0.0
+        # pad_move: (x, y, forward) from the stick / D-pad, x right, y down, forward from A / RT
+        pmx, pmy, pfwd = pad_move if pad_move is not None else (0, 0, False)
         if self.direct:
             sx = (keys[pygame.K_RIGHT] or keys[pygame.K_d]) - (keys[pygame.K_LEFT] or keys[pygame.K_a])
             sy = (keys[pygame.K_DOWN] or keys[pygame.K_s]) - (keys[pygame.K_UP] or keys[pygame.K_w])
+            if not sx and not sy and (pmx or pmy):
+                sx, sy = pmx, pmy
+            direct_fwd = (not sx and not sy and not pmx and not pmy and pfwd
+                          and not any(keys[k] for k in (pygame.K_UP, pygame.K_w, pygame.K_DOWN, pygame.K_s,
+                                                        pygame.K_LEFT, pygame.K_a, pygame.K_RIGHT, pygame.K_d)))
             # screen right = +x -y ; screen down = +x +y
             dx, dy = sx + sy, sy - sx
+            if direct_fwd:
+                dx, dy = DIRS[self.facing]
         else:
             fwd = (keys[pygame.K_UP] or keys[pygame.K_w]) - (keys[pygame.K_DOWN] or keys[pygame.K_s])
+            held = (keys[pygame.K_RIGHT] or keys[pygame.K_d]) - (keys[pygame.K_LEFT] or keys[pygame.K_a])
+            if not fwd and not held and pad_move is not None:
+                # same convention as the keyboard and Haunted Mansion: a turn wins over a step
+                if pmx:
+                    held = 1 if pmx > 0 else -1
+                elif pmy:
+                    fwd = -1 if pmy > 0 else 1
+                elif pfwd:
+                    fwd = 1           # A or the right trigger walks forwards
             if fwd:
                 fx, fy = DIRS[self.facing]
                 dx, dy = fx * fwd, fy * fwd
-            held = (keys[pygame.K_RIGHT] or keys[pygame.K_d]) - (keys[pygame.K_LEFT] or keys[pygame.K_a])
             if held:
                 self.turn_timer -= dt
                 if self.turn_timer <= 0:
@@ -947,8 +971,208 @@ class Game:
         if qualifies:
             self.state = "name"
             self.name_entry = ""
+            self.name_cursor = 0
         else:
             self.state = self.end_reason
+
+    # -------------------------------------------------------------- gamepad
+    NAME_MAX = 8
+    NAME_CYCLE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 "
+
+    def use_pad(self):
+        """True while a controller is plugged in, or on the Zen Station (hints then name pad buttons)."""
+        return self.zenstation or (self.pads is not None and self.pads.player(0) is not None)
+
+    def btn(self, pad_key, keyboard):
+        """The on-screen name of a control: a pad button in pad mode, else the key."""
+        if not self.use_pad():
+            return keyboard
+        fam = "xbox"
+        if self.pads is not None and self.pads.player(0) is not None:
+            fam = self.pads.player(0).family
+        if pad_key in ("LB", "RB"):
+            if fam == "playstation":
+                return {"LB": "L1", "RB": "R1"}[pad_key]
+            return pad_key
+        return pads.LABELS.get(fam, pads.LABELS["xbox"]).get(pad_key, pad_key)
+
+    def control_lines(self):
+        """The title screen's control list in pad mode (the keyboard list is drawn unchanged)."""
+        a, x, y = self.btn("A", "Enter"), self.btn("X", "Space"), self.btn("Y", "M")
+        rt, start, b = self.btn("RT", ""), self.btn("START", "P"), self.btn("B", "Esc")
+        lb, rb = self.btn("LB", "Tab"), self.btn("RB", "Tab")
+        return [
+            "Left stick or D-pad: turn and walk",
+            f"{a} / {rt}: walk forwards      {x}: pick up, drop, fit, repair",
+            f"{lb} / {rb}: swap Archie / Holly      {y}: ship map",
+            f"{start}: pause      {b}: back",
+        ]
+
+    def apply_pad(self, dt):
+        """One frame of the first pad: menus, name entry and button presses.
+        Held walking is applied later, in update(), from pad_walk()."""
+        if self.pads is None:
+            return
+        pad = self.pads.player(0)
+        if pad is None:
+            return
+        ctx = self.state
+        if ctx != self._pad_ctx:
+            self._pad_ctx = ctx
+            self._menu_repeat.reset()
+        if self.state in ("title", "name"):
+            for dx, dy in self._menu_repeat.pulses(pad.menu_vector(), dt):
+                self._pad_menu(dx, dy)
+        combo = pad.buttons[pads.X] and pad.buttons[pads.B]
+        for button in sorted(pad.pressed):
+            if combo and button in (pads.X, pads.B):
+                continue          # X + B held together is the quit chord, not an action
+            self._pad_button(button)
+
+    def pad_walk(self):
+        """(x, y, forward) for walking this frame, or None."""
+        if self.pads is None or self.state != "play":
+            return None
+        pad = self.pads.player(0)
+        if pad is None:
+            return None
+        x, y = pad.raw_xy()
+        fwd = pad._rt_on or pad.buttons[pads.A]
+        if pad.buttons[pads.X] and pad.buttons[pads.B]:
+            return (0, 0, False)
+        return (x, y, bool(fwd))
+
+    def _pad_menu(self, dx, dy):
+        if self.state == "title":
+            if dx < 0:
+                self._pick(0)
+            elif dx > 0:
+                self._pick(1)
+            elif dy:
+                self._pick(1 - self.pick)
+        elif self.state == "name":
+            if dx:
+                self.name_cursor = max(0, min(len(self.name_entry), self.name_cursor + dx))
+            if dy:
+                self._name_cycle(-1 if dy > 0 else 1)
+
+    def _pick(self, i):
+        if self.pick != i:
+            self.pick = i
+            self.snd.play("select")
+
+    def _name_cycle(self, step):
+        """Up / down cycles the letter under the cursor (Haunted Mansion's pad name entry)."""
+        name = self.name_entry
+        c = self.name_cursor
+        cyc = self.NAME_CYCLE
+        if c >= len(name):
+            if len(name) >= self.NAME_MAX:
+                return
+            self.name_entry = name + (cyc[0] if step > 0 else cyc[-1])
+            self.name_cursor = len(self.name_entry) - 1
+            return
+        ch = name[c].upper()
+        i = cyc.index(ch) if ch in cyc else 0
+        self.name_entry = name[:c] + cyc[(i + step) % len(cyc)] + name[c + 1:]
+
+    def _name_delete(self):
+        name = self.name_entry
+        c = self.name_cursor
+        if not name:
+            return
+        if c >= len(name):
+            self.name_entry = name[:-1]
+            self.name_cursor = len(self.name_entry)
+        else:
+            self.name_entry = name[:c] + name[c + 1:]
+            self.name_cursor = min(c, len(self.name_entry))
+
+    def _save_name(self):
+        name = self.name_entry.strip()[:self.NAME_MAX] or "Ace"
+        if name.isupper():
+            name = name[:1] + name[1:].lower()
+        else:
+            name = name[:1].upper() + name[1:]
+        self.scores.append({"name": name, "score": self.final_score, "won": self.end_reason == "won"})
+        self.scores.sort(key=lambda s: -s["score"])
+        self.save_scores()
+        self.state = "won" if self.end_reason == "won" else "lost"
+
+    def _start_game(self):
+        self.reset()
+        self.state = "play"
+        self.snd.ambience(True)
+
+    def _to_title(self):
+        self.state = "title"
+        self.snd.ambience(True, "title_theme")
+
+    def _pad_button(self, button):
+        if button == pads.GUIDE:
+            return
+        st = self.state
+        if st == "title":
+            if button in (pads.A, pads.START):
+                self._start_game()
+            elif button in (pads.LEFTSHOULDER, pads.RIGHTSHOULDER):
+                self._pick(1 - self.pick)
+            return
+        if st == "name":
+            if button in (pads.A, pads.START):
+                self._save_name()
+            elif button == pads.X:
+                self._name_delete()
+            elif button == pads.B:
+                # skip: keep the default name so the pad can always finish
+                self.name_entry = ""
+                self._save_name()
+            return
+        if st in ("won", "lost"):
+            if button in (pads.A, pads.START, pads.B):
+                self._to_title()
+            return
+        if st == "victory_anim":
+            if button in (pads.A, pads.START):
+                self.finish("won")
+            return
+        if st == "map":
+            if button in (pads.Y, pads.BACK, pads.B, pads.START):
+                self.state = "play"
+            return
+        if st == "pause":
+            if button in (pads.START, pads.A):
+                self.state = "play"
+            elif button == pads.B:
+                self._to_title()
+            elif button in (pads.Y, pads.BACK):
+                self.state = "map"
+            return
+        if st != "play":
+            return
+        if button == pads.X:
+            self.action()
+        elif button in (pads.Y, pads.BACK):
+            self.state = "map"
+        elif button == pads.START:
+            self.state = "pause"
+        elif button == pads.B:
+            self.state = "pause"
+        elif button in (pads.LEFTSHOULDER, pads.RIGHTSHOULDER):
+            self.character = "holly" if self.character == "archie" else "archie"
+            self.snd.play("swap")
+            self.say(f"Now playing as {self.character.capitalize()}", 1.6)
+
+    def quit_chord(self, dt):
+        """Holding X and B together for a second leaves the game (exit code 75)."""
+        if self.pads is None:
+            return False
+        held = any(p.buttons[pads.X] and p.buttons[pads.B] for p in self.pads.order)
+        if held:
+            self._quit_held = getattr(self, "_quit_held", 0.0) + dt
+            return self._quit_held >= 1.0
+        self._quit_held = 0.0
+        return False
 
     # ---------------------------------------------------------------- drawing
     def text(self, s, font, col, pos, anchor="topleft", shadow=True):
@@ -1706,7 +1930,12 @@ class Game:
         pygame.draw.rect(scr, (10, 12, 24), (0, H - BOTTOM_H, W, BOTTOM_H))
         pygame.draw.line(scr, (70, 150, 220), (0, H - BOTTOM_H), (W, H - BOTTOM_H), 2)
         mode = "Direct" if self.direct else "Turn/walk"
-        hint = f"{mode}: Arrows / WASD    Space / E: pick up, drop, repair    Tab: swap    M: map    P: pause    V: control mode"
+        if self.use_pad():
+            hint = (f"{mode}: stick / D-pad    {self.btn('X', '')}: pick up, drop, repair    "
+                    f"{self.btn('LB', '')}/{self.btn('RB', '')}: swap    {self.btn('Y', '')}: map    "
+                    f"{self.btn('START', '')}: pause")
+        else:
+            hint = f"{mode}: Arrows / WASD    Space / E: pick up, drop, repair    Tab: swap    M: map    P: pause    V: control mode"
         self.text(hint, "small", (190, 200, 220), (12, H - BOTTOM_H + 11), shadow=False)
         # inventory: three slots rising above the bottom bar, each with the part icon and name
         slot_w, slot_h, gap = 78, 36, 4
@@ -1904,20 +2133,32 @@ class Game:
             self.text(f"{KIND_LABEL[k].title()} {c[k]}/{KIND_TOTAL[k]}", "mid", (200, 230, 255), (lx, yy))
             yy += 30
         self.text(f"Rooms explored {len(self.visited)}/{len(ship.ROOMS)}", "mid", (200, 230, 255), (lx, yy))
-        self.text("M / Esc: back to the ship", "small", (180, 190, 210), (W // 2, H - 30), "center")
+        if self.use_pad():
+            foot = f"{self.btn('Y', '')} / {self.btn('B', '')}: back to the ship"
+        else:
+            foot = "M / Esc: back to the ship"
+        self.text(foot, "small", (180, 190, 210), (W // 2, H - 30), "center")
 
     def draw_pause(self):
         ov = pygame.Surface((W, H), pygame.SRCALPHA)
         ov.fill((0, 0, 10, 190))
         self.screen.blit(ov, (0, 0))
         self.text("PAUSED", "big", (150, 220, 255), (W // 2, 250), "center")
-        lines = [
-            "Left / Right (A / D): turn      Up / Down (W / S): walk forwards / backwards",
-            "V: switch to direct isometric movement (and back)",
-            "Space / E: pick up, drop, fit a part or repair",
-            "Tab: swap between Archie and Holly      M: ship map",
-            "N: sound on / off      P: resume      Esc: title screen",
-        ]
+        if self.use_pad():
+            lines = [
+                f"Left stick or D-pad: turn and walk      {self.btn('A', '')} / {self.btn('RT', '')}: walk forwards",
+                f"{self.btn('X', '')}: pick up, drop, fit a part or repair",
+                f"{self.btn('LB', '')} / {self.btn('RB', '')}: swap between Archie and Holly      {self.btn('Y', '')}: ship map",
+                f"{self.btn('START', '')} / {self.btn('A', '')}: resume      {self.btn('B', '')}: title screen",
+            ]
+        else:
+            lines = [
+                "Left / Right (A / D): turn      Up / Down (W / S): walk forwards / backwards",
+                "V: switch to direct isometric movement (and back)",
+                "Space / E: pick up, drop, fit a part or repair",
+                "Tab: swap between Archie and Holly      M: ship map",
+                "N: sound on / off      P: resume      Esc: title screen",
+            ]
         for i, ln in enumerate(lines):
             self.text(ln, "mid", (230, 235, 245), (W // 2, 340 + i * 40), "center")
 
@@ -1955,20 +2196,30 @@ class Game:
         scr.blit(s, panel)
         who = "Archie" if self.pick == 0 else "Holly"
         self.text(f"Play as {who}", "sub", (255, 230, 120), (panel.centerx, panel.top + 30), "center")
-        self.text("Left / Right: choose Archie or Holly      Enter / Space: start", "small", (220, 230, 245), (panel.centerx, panel.top + 62), "center")
-        lines = [
-            "Left / Right (A / D): turn    Up / Down (W / S): walk",
-            "V: direct isometric movement on / off",
-            "Space / E: pick up, drop, fit parts, repair, engage",
-            "Tab: swap Archie / Holly    M: ship map    P: pause",
-            "Repair 5 computers, 4 electronics and 4 robots,",
-            "then engage hyperspace on the Bridge before the crew thaw!",
-        ]
+        if self.use_pad():
+            choose = f"Left / Right: choose Archie or Holly      {self.btn('A', '')}: start"
+        else:
+            choose = "Left / Right: choose Archie or Holly      Enter / Space: start"
+        self.text(choose, "small", (220, 230, 245), (panel.centerx, panel.top + 62), "center")
+        if self.use_pad():
+            lines = self.control_lines() + [
+                "Repair 5 computers, 4 electronics and 4 robots,",
+                "then engage hyperspace on the Bridge before the crew thaw!",
+            ]
+        else:
+          lines = [
+              "Left / Right (A / D): turn    Up / Down (W / S): walk",
+              "V: direct isometric movement on / off",
+              "Space / E: pick up, drop, fit parts, repair, engage",
+              "Tab: swap Archie / Holly    M: ship map    P: pause",
+              "Repair 5 computers, 4 electronics and 4 robots,",
+              "then engage hyperspace on the Bridge before the crew thaw!",
+          ]
         for i, ln in enumerate(lines):
             col = (255, 210, 140) if i >= 4 else (210, 220, 240)
             self.text(ln, "small", col, (panel.centerx, panel.top + 96 + i * 26), "center", shadow=False)
         if int(self.title_t * 1.5) % 2 == 0:
-            self.text("PRESS ENTER TO START", "mid", (140, 255, 190), (panel.centerx, panel.bottom - 26), "center")
+            self.text(f"PRESS {self.btn('A', 'ENTER')} TO START", "mid", (140, 255, 190), (panel.centerx, panel.bottom - 26), "center")
         self.text(BRAND, "mid", (255, 230, 170), (W // 2, H - 62), "center")
         self.text(COPYRIGHT, "small", (210, 215, 230), (W // 2, H - 32), "center")
         self.draw_title_scores()
@@ -2087,9 +2338,24 @@ class Game:
         pygame.draw.line(scr, (60, 110, 170), (panel.left + 30, y + 12), (panel.right - 30, y + 12), 1)
         if self.state == "name":
             self.text("New high score! Type your name:", "mid", (140, 255, 190), (panel.centerx, y + 10), "center")
-            shown = self.name_entry + ("_" if int(self.title_t * 2) % 2 == 0 else "")
-            self.text(shown or "_", "sub", (255, 255, 255), (panel.centerx, y + 50), "center")
-            self.text("Enter: save", "small", (200, 210, 230), (panel.centerx, y + 95), "center")
+            caret = "_" if int(self.title_t * 2) % 2 == 0 else " "
+            if self.use_pad():
+                name = self.name_entry
+                c = self.name_cursor
+                if c >= len(name):
+                    shown = name + (caret if caret == "_" else "_")
+                else:
+                    mark = f"[{name[c]}]" if caret == "_" else name[c]
+                    shown = name[:c] + mark + name[c + 1:]
+            else:
+                shown = self.name_entry + caret
+            self.text(shown.strip() or "_", "sub", (255, 255, 255), (panel.centerx, y + 50), "center")
+            if self.use_pad():
+                hint = (f"Up / Down: letter    Left / Right: move    {self.btn('A', '')}: save    "
+                        f"{self.btn('X', '')}: delete    {self.btn('B', '')}: skip")
+            else:
+                hint = "Enter: save"
+            self.text(hint, "small", (200, 210, 230), (panel.centerx, y + 95), "center")
         else:
             self.text("HIGH SCORES", "mid", (150, 220, 255), (panel.centerx, y + 22), "center")
             for i, sc in enumerate(self.scores[:10]):
@@ -2099,49 +2365,70 @@ class Game:
                 nm = nm[:1].upper() + nm[1:]
                 self.text(f"{i + 1:>2}.  {nm}", "smallb", (225, 230, 245), (colx, yy), shadow=False)
                 self.text(str(sc["score"]), "smallb", (225, 230, 245), (colx + 220, yy), "topright", shadow=False)
-            self.text("Enter: title screen", "small", (200, 210, 230), (panel.centerx, panel.bottom - 24), "center")
+            self.text(f"{self.btn('A', 'Enter')}: title screen", "small", (200, 210, 230), (panel.centerx, panel.bottom - 24), "center")
         self.text(BRAND + "    " + COPYRIGHT, "small", (200, 205, 220), (W // 2, H - 30), "center")
 
 
 # ----------------------------------------------------------------------------------------------
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    fullscreen = "--fullscreen" in argv or os.environ.get("ZENSTATION") == "1"
+    fullscreen = screenfit.fullscreen_requested("--fullscreen" in argv)
+    pad_choice = None
+    if "--pad" in argv:
+        i = argv.index("--pad")
+        if i + 1 < len(argv) and argv[i + 1] in pads.PAD_NAMES:
+            pad_choice = argv[i + 1]
     pygame.mixer.pre_init(22050, -16, 1, 512)
     pygame.init()
-    flags = pygame.FULLSCREEN | pygame.SCALED if fullscreen else pygame.RESIZABLE
-    try:
-        screen = pygame.display.set_mode((W, H), flags)
-    except pygame.error:
-        screen = pygame.display.set_mode((W, H))
+    headless = os.environ.get("SDL_VIDEODRIVER") == "dummy"
+    view = screenfit.open_display((W, H), fullscreen=fullscreen and not headless, headless=headless)
+    screen = view.surface
     pygame.display.set_caption("HMS St Herbert")
     canvas = pygame.Surface((W, H))
     game = Game(canvas)
+    game.pads = pads.Pads()
+    if not headless:
+        game.pads.scan()
+    if pad_choice:
+        game.pads.attach_synthetic(pads.PAD_NAMES[pad_choice])
     game.snd.ambience(True, "title_theme")
     clock = pygame.time.Clock()
     running = True
+    exit_code = 0
     while running:
         dt = min(0.05, clock.tick(60) / 1000)
+        game.pads.begin_frame()
         for e in pygame.event.get():
             if e.type == pygame.QUIT:
                 running = False
+            elif game.pads.handle_event(e):
+                pass
             else:
                 game.handle_event(e)
-        game.update(dt)
+        game.pads.poll()
+        game.pads.finish()
+        # Holding X and B together for a second leaves cleanly, back to the launcher.
+        if game.quit_chord(dt):
+            exit_code = 75
+            break
+        game.apply_pad(dt)
+        game.update(dt, pad_move=game.pad_walk())
         game.draw()
         if game.state in ("play", "pause"):
             game.draw_corner_map()
-        screen.fill((0, 0, 0))
-        sw, sh = screen.get_size()
-        k = min(sw / W, sh / H)
-        if (sw, sh) != (W, H):
+        if screen is canvas or screen.get_size() == (W, H):
+            if screen is not canvas:
+                screen.blit(canvas, (0, 0))
+        else:
+            screen.fill((0, 0, 0))
+            sw, sh = screen.get_size()
+            k = min(sw / W, sh / H)
             scaled = pygame.transform.smoothscale(canvas, (int(W * k), int(H * k)))
             screen.blit(scaled, ((sw - scaled.get_width()) // 2, (sh - scaled.get_height()) // 2))
-        else:
-            screen.blit(canvas, (0, 0))
-        pygame.display.flip()
+        view.present()
     pygame.quit()
+    return exit_code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

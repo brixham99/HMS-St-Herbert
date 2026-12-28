@@ -211,6 +211,273 @@ def freeze_aliens(g):
             a.species = a.species
 
 
+
+
+# ---------------------------------------------------------------- gamepad and television (Zen Station)
+def pad_frame(g, dt=1 / 60):
+    """One frame of pad handling, as main() does it (without the display)."""
+    g.pads.begin_frame()
+    g.pads.poll()
+    g.pads.finish()
+    quit_now = g.quit_chord(dt)
+    g.apply_pad(dt)
+    g.update(dt, NOKEYS, pad_move=g.pad_walk())
+    return quit_now
+
+
+def pad_button(g, pad, button, down=True, up=True):
+    pad.set_button(button, True)
+    pad_frame(g)
+    if up:
+        pad.set_button(button, False)
+        pad_frame(g)
+
+
+def pad_tests(screen):
+    import pads
+    import screenfit
+
+    def fresh(state="title"):
+        g = G.Game(screen, headless=True)
+        g.pads = pads.Pads()
+        pad = g.pads.attach_synthetic(pads.PAD_NAMES["xbox"])
+        if state != "title":
+            g.reset()
+            g.state = state
+        return g, pad
+
+    # hints
+    g, pad = fresh()
+    check(g.use_pad(), "a connected pad switches the hints to pad button names")
+    g.draw()
+    save(screen, "15_pad_title.png")
+    gk = G.Game(screen, headless=True)
+    check(not gk.use_pad() and gk.btn("X", "SPACE") == "SPACE", "with no pad and no ZENSTATION the hints keep the keyboard keys")
+    os.environ["ZENSTATION"] = "1"
+    gz = G.Game(screen, headless=True)
+    check(gz.use_pad() and gz.btn("A", "Enter") == "A", "ZENSTATION=1 shows pad button names even before a pad is seen")
+    os.environ.pop("ZENSTATION", None)
+
+    # title: choose and start
+    g, pad = fresh()
+    pad_button(g, pad, pads.DPAD_RIGHT)
+    check(g.pick == 1 and g.state == "title", "title: D-pad right chooses Holly")
+    pad_button(g, pad, pads.DPAD_LEFT)
+    check(g.pick == 0, "title: D-pad left chooses Archie")
+    pad_button(g, pad, pads.RIGHTSHOULDER)
+    check(g.pick == 1, "title: a shoulder button swaps the choice")
+    pad.set_axis(pads.AXIS_LEFTX, -30000)
+    pad_frame(g)
+    pad.set_axis(pads.AXIS_LEFTX, 0)
+    pad_frame(g)
+    check(g.pick == 0, "title: left stick chooses Archie")
+    pad_button(g, pad, pads.A)
+    check(g.state == "play" and g.character == "archie", "title: A starts the game")
+
+    # movement: turn / walk, like the keyboard and Haunted Mansion
+    g, pad = fresh("play")
+    g.direct = False
+    g.facing = "N"
+    pad_button(g, pad, pads.DPAD_RIGHT, up=False)
+    check(g.facing == "E", f"play: D-pad right turns clockwise ({g.facing})")
+    pad.set_button(pads.DPAD_RIGHT, False)
+    pad_frame(g)
+    x0, y0 = g.px, g.py
+    pad.set_button(pads.DPAD_UP, True)
+    for _ in range(10):
+        pad_frame(g)
+    pad.set_button(pads.DPAD_UP, False)
+    pad_frame(g)
+    check(g.px > x0 + 0.05 and abs(g.py - y0) < 0.05, "play: D-pad up walks forwards (east)")
+    x0 = g.px
+    pad.set_button(pads.A, True)
+    for _ in range(10):
+        pad_frame(g)
+    pad.set_button(pads.A, False)
+    pad_frame(g)
+    check(g.px > x0 + 0.05, "play: A walks forwards")
+    x0 = g.px
+    pad.set_axis(pads.AXIS_TRIGGERRIGHT, 30000)
+    for _ in range(10):
+        pad_frame(g)
+    pad.set_axis(pads.AXIS_TRIGGERRIGHT, 0)
+    pad_frame(g)
+    check(g.px > x0 + 0.05, "play: the right trigger walks forwards")
+    x0 = g.px
+    pad.set_axis(pads.AXIS_LEFTY, 30000)
+    for _ in range(10):
+        pad_frame(g)
+    pad.set_axis(pads.AXIS_LEFTY, 0)
+    pad_frame(g)
+    check(g.px < x0 - 0.05, "play: stick down walks backwards")
+    # stick drift inside the deadzone does nothing
+    x0, y0, f0 = g.px, g.py, g.facing
+    pad.set_axis(pads.AXIS_LEFTX, 4000)
+    for _ in range(20):
+        pad_frame(g)
+    pad.set_axis(pads.AXIS_LEFTX, 0)
+    check(g.facing == f0 and abs(g.px - x0) < 1e-6, "play: small stick drift is ignored")
+
+    # direct isometric movement
+    g.direct = True
+    x0, y0 = g.px, g.py
+    pad.set_button(pads.DPAD_RIGHT, True)
+    for _ in range(6):
+        pad_frame(g)
+    pad.set_button(pads.DPAD_RIGHT, False)
+    pad_frame(g)
+    check((g.px - x0) - (g.py - y0) > 0.05, "play (direct): D-pad right moves towards screen right")
+    g.direct = False
+
+    # actions
+    g, pad = fresh("play")
+    pad_button(g, pad, pads.LEFTSHOULDER)
+    check(g.character == "holly", "play: LB swaps to Holly")
+    pad_button(g, pad, pads.RIGHTSHOULDER)
+    check(g.character == "archie", "play: RB swaps back to Archie")
+    pad_button(g, pad, pads.Y)
+    check(g.state == "map", "play: Y opens the ship map")
+    g.draw()
+    save(screen, "16_pad_map.png")
+    pad_button(g, pad, pads.B)
+    check(g.state == "play", "map: B closes the ship map")
+    pad_button(g, pad, pads.BACK)
+    check(g.state == "map", "play: View opens the ship map")
+    pad_button(g, pad, pads.Y)
+    check(g.state == "play", "map: Y closes the ship map")
+    pad_button(g, pad, pads.START)
+    check(g.state == "pause", "play: Start pauses")
+    g.draw()
+    save(screen, "17_pad_pause.png")
+    pad_button(g, pad, pads.START)
+    check(g.state == "play", "pause: Start resumes")
+    pad_button(g, pad, pads.B)
+    check(g.state == "pause", "play: B pauses")
+    pad_button(g, pad, pads.B)
+    check(g.state == "title", "pause: B returns to the title screen")
+
+    # X picks up a part
+    g, pad = fresh("play")
+    part = g.parts[0]
+    g.room_id = part["room"]
+    placed = False
+    for ox, oy in ((0.5, 0), (-0.5, 0), (0, 0.5), (0, -0.5), (0, 0)):
+        if not g.blocked(g.room_id, part["x"] + ox, part["y"] + oy):
+            g.px, g.py = part["x"] + ox, part["y"] + oy
+            placed = True
+            break
+    g.aliens[g.room_id] = []
+    check(placed and g.near_part() is part, "test setup: standing next to a spare part")
+    pr = g.prompt()
+    check(pr.startswith("[X]"), f"interaction prompt names the pad button ({pr})")
+    pad_button(g, pad, pads.X)
+    check(part["taken"] and len(g.inv) == 1, "play: X picks up a part")
+    g.px, g.py = g.room.w / 2, g.room.h / 2
+    away = g.near_part() is None and g.near_system() is None and not g.near_helm()
+    if away:
+        pad_button(g, pad, pads.X)
+        check(len(g.inv) == 0 and not part["taken"], "play: X away from parts and systems drops the carried part")
+
+    # keyboard still works with a pad connected
+    g, pad = fresh("play")
+    key(g, pygame.K_p)
+    check(g.state == "pause", "keyboard: P still pauses with a pad connected")
+    key(g, pygame.K_p)
+    key(g, pygame.K_m)
+    check(g.state == "map", "keyboard: M still opens the map with a pad connected")
+    key(g, pygame.K_m)
+    before = g.character
+    key(g, pygame.K_TAB)
+    check(g.character != before, "keyboard: Tab still swaps with a pad connected")
+
+    # high-score name entry with the pad
+    g, pad = fresh("play")
+    g.scores = []
+    g.finish("lives")
+    check(g.state == "name", "game over offers high-score name entry")
+    pad_button(g, pad, pads.DPAD_UP)
+    check(g.name_entry == "A", f"name entry: Up picks the first letter ({g.name_entry!r})")
+    pad_button(g, pad, pads.DPAD_DOWN)
+    check(g.name_entry == " ", f"name entry: Down cycles backwards to space ({g.name_entry!r})")
+    pad_button(g, pad, pads.DPAD_UP)
+    pad_button(g, pad, pads.DPAD_RIGHT)
+    pad_button(g, pad, pads.DPAD_UP)
+    check(g.name_entry == "AA", f"name entry: Right moves on and Up adds a letter ({g.name_entry!r})")
+    g.draw()
+    save(screen, "18_pad_name_entry.png")
+    pad_button(g, pad, pads.X)
+    check(g.name_entry == "A", f"name entry: X deletes ({g.name_entry!r})")
+    pad_button(g, pad, pads.DPAD_RIGHT)
+    pad_button(g, pad, pads.DPAD_UP)
+    pad_button(g, pad, pads.A)
+    check(g.state == "lost" and g.scores and g.scores[0]["name"] == "Aa",
+          f"name entry: A saves the name ({g.scores[0]['name'] if g.scores else None})")
+    pad_button(g, pad, pads.A)
+    check(g.state == "title", "game over: A returns to the title screen")
+
+    # victory sequence and its name entry
+    g, pad = fresh("play")
+    g.scores = []
+    g.start_victory()
+    pad_button(g, pad, pads.A)
+    check(g.state == "name", f"victory: A skips the hyperspace sequence to the results ({g.state})")
+    pad_button(g, pad, pads.B)
+    check(g.state == "won" and g.scores and g.scores[0]["name"] == "Ace", "name entry: B skips with the default name")
+    pad_button(g, pad, pads.START)
+    check(g.state == "title", "victory: Start returns to the title screen")
+
+    # quit chord: X + B held for a second
+    g, pad = fresh("play")
+    pad.set_button(pads.X, True)
+    fired = [pad_frame(g) for _ in range(90)]
+    check(not any(fired), "holding X alone never quits")
+    pad.set_button(pads.X, False)
+    pad_frame(g)
+    pad.set_button(pads.X, True)
+    pad.set_button(pads.B, True)
+    t = 0.0
+    quit_at = None
+    for _ in range(120):
+        if pad_frame(g):
+            quit_at = t
+            break
+        t += 1 / 60
+    check(quit_at is not None and 0.95 <= quit_at + 1 / 60 <= 1.1, f"holding X and B quits after about a second ({quit_at})")
+    check(g.state == "play", "the X + B chord does not act or pause")
+    src = open(os.path.join(HERE, "game.py")).read()
+    check("exit_code = 75" in src and "sys.exit(main())" in src, "the quit chord exits with code 75")
+
+    # television fit
+    check(screenfit.fit_rect((1280, 800), (1920, 1080)) == (96, 0, 1728, 1080), "1280x800 fits a 1920x1080 TV aspect-correct")
+    check(screenfit.fit_rect((1280, 800), (3840, 2160)) == (192, 0, 3456, 2160), "1280x800 fits a 4K TV aspect-correct")
+    check(screenfit.fullscreen_requested(False, "1") and not screenfit.fullscreen_requested(False, ""), "ZENSTATION=1 requests full screen")
+
+    # performance: cached room backgrounds, full draw
+    g, pad = fresh("play")
+    import time
+    for rid in ship.ROOMS:
+        g.room_id = rid
+        g.draw()
+    worst = 0.0
+    total = 0.0
+    n = 0
+    for rid in ship.ROOMS:
+        g.room_id = rid
+        for _ in range(5):
+            t0 = time.perf_counter()
+            g.draw()
+            g.draw_corner_map()
+            d = time.perf_counter() - t0
+            worst = max(worst, d)
+            total += d
+            n += 1
+    avg = total / n
+    print(f"      draw time over all rooms: average {avg * 1000:.1f} ms, worst {worst * 1000:.1f} ms (this box)")
+    check(avg < 0.012, f"average frame draw {avg * 1000:.1f} ms leaves room for a Pi 5 at 60 fps")
+    g.draw()
+    save(screen, "19_pad_gameplay.png")
+
+
 def main():
     pygame.init()
     pygame.display.set_mode((G.W, G.H))
@@ -716,6 +983,8 @@ def main():
     gl.state = "lost"
     gl.draw()
     save(screen, "09_thaw_gameover.png")
+
+    pad_tests(screen)
 
     print()
     print(f"{len(PASSES)} passed, {len(FAILS)} failed")
