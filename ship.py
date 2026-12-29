@@ -35,6 +35,7 @@ STYLES = {
     "engineer": dict(f1=(80, 76, 70), f2=(68, 64, 60), wall=(86, 80, 72), trim=(255, 150, 60), accent=(255, 170, 80), kind="engineer"),
     "reactor":  dict(f1=(58, 66, 70), f2=(48, 56, 60), wall=(60, 70, 76), trim=(120, 255, 200), accent=(140, 255, 210), kind="reactor"),
     "podbay":   dict(f1=(70, 76, 88), f2=(58, 64, 76), wall=(100, 108, 124), trim=(240, 196, 70), accent=(255, 208, 90), kind="airlock"),
+    "brig":     dict(f1=(62, 64, 74), f2=(50, 52, 62), wall=(72, 70, 78), trim=(230, 70, 60), accent=(255, 120, 70), kind="brig"),
     "drive":    dict(f1=(54, 50, 84), f2=(44, 42, 72), wall=(58, 52, 92), trim=(170, 130, 255), accent=(190, 150, 255), kind="drive"),
 }
 
@@ -46,6 +47,7 @@ ROOM_DEFS = {
     "sensor_dome":       ("Forward Sensor Dome",        (3, 1), (7, 7), "lab"),
     "astrogation":       ("Astrogation Suite",          (4, 1), (7, 7), "lab"),
     "captains":          ("Captain's Ready Room",       (5, 1), (7, 7), "quarters"),
+    "brig":              ("The Brig",                    (5, 2), (10, 9), "brig"),
     "forward_spine":     ("Forward Spine Corridor",     (4, 2), (8, 6), "corridor"),
     "port_airlock":      ("Port Airlock",               (2, 3), (6, 6), "airlock"),
     "port_cryo":         ("Port Cryo Chamber",          (3, 3), (9, 8), "cryo"),
@@ -89,6 +91,7 @@ ROOM_DEFS = {
 # Explicit links (room, side). Every adjacency we want joined is listed once.
 LINKS = [
     ("bridge", "S"), ("sensor_dome", "E"), ("astrogation", "E"), ("astrogation", "S"),
+    ("captains", "S"),
     ("forward_spine", "S"),
     ("port_airlock", "E"), ("port_cryo", "E"), ("computer_core", "E"), ("starboard_cryo", "E"),
     ("port_cryo", "S"), ("computer_core", "S"), ("starboard_cryo", "S"),
@@ -222,6 +225,7 @@ PROPS = {
     "port_tube": [("pipe_junction", 0.8, 6.9)],
     "starboard_tube": [("pipe_junction", 4.2, 6.9)],
     "port_conduit": [("barrel", 0.8, 5.9)],
+    "brig": [("brig_console", 8.6, 7.4)],
     "sb_conduit": [("barrel", 4.2, 1.0), ("pipe_junction", 0.8, 6.0)],
 }
 
@@ -256,7 +260,24 @@ FOOT = {  # half extents (hx, hy) of solid props
 
 # The Hyperspace Drive Chamber's centrepiece. Reactor Core keeps the smaller drive_core.
 HYPERDRIVE_SCALE = 2.0
+FOOT["brig_console"] = (0.55, 0.42)
 FOOT["hyperdrive"] = (FOOT["drive_core"][0] * HYPERDRIVE_SCALE, FOOT["drive_core"][1] * HYPERDRIVE_SCALE)
+
+# Painted props are blitted with the bottom of the picture on the prop position, so the
+# picture's footprint sits behind that point. Collision uses these boxes instead:
+# (offset x, offset y, half width, half depth), measured against the drawn base.
+# FOOT itself stays as the drawing/depth size used elsewhere.
+COLLIDE = {
+    "crate": (-0.32, -0.32, 0.46, 0.43),
+    "console_deco": (-0.36, -0.34, 0.50, 0.40),
+    "helm": (-0.30, -0.10, 0.95, 0.55),
+    "drive_core": (-0.45, -0.40, 0.64, 0.60),
+    "medbay": (-0.40, -0.76, 0.48, 0.96),
+    "hyperdrive": (-0.70, -0.55, 1.25, 1.15),
+    "system": (-0.28, -0.26, 0.50, 0.42),
+    "robot": (-0.04, -0.38, 0.46, 0.48),
+    "brig_console": (-0.10, -0.10, 0.48, 0.40),
+}
 
 # Aliens: room -> [(species, x, y)]
 ALIENS = {
@@ -312,10 +333,18 @@ class Room:
 
     def door_span(self, side):
         """Tiles along the wall covered by the doorway: [a, b)."""
+        if (self.id, side) in DOOR_OFFSETS:
+            a = DOOR_OFFSETS[(self.id, side)]
+            return a, a + DOOR_W
         length = self.w if side in ("N", "S") else self.h
         a = (length - DOOR_W) // 2
         return a, a + DOOR_W
 
+
+# Doorways moved off centre: the Brig entrance sits at the starboard end of its
+# north-east wall so it opens into the guard area beside the cell block. The
+# Captain's Ready Room door is moved to the same relative place on its south edge.
+DOOR_OFFSETS = {("brig", "N"): 7.7, ("captains", "S"): 4.95}
 
 ROOMS = {rid: Room(rid) for rid in ROOM_DEFS}
 GRID = {r.grid: rid for rid, r in ROOMS.items()}
@@ -428,3 +457,46 @@ def validate():
 
 def ship_outline_cells():
     return [r.grid for r in ROOMS.values()]
+
+
+# The Brig: a deep holding cell set into the back corner. Its rear is the
+# north-east wall (y = 0), its left side the north-west wall (x = 0), and its
+# right side a solid partition bulkhead. The barred front faces the camera and
+# runs from the north-west wall to the partition. The entrance door is on the
+# north-east wall, starboard of the partition, opening into the guard area.
+BRIG_CELL = dict(x0=0.0, y0=0.0, x1=6.6, y1=6.2, door0=3.3, door1=5.0)
+BRIG_PART = dict(x0=6.6, x1=7.1, y0=0.0, y1=6.45)     # partition bulkhead, cell side to guard side
+BRIG_CONSOLE = (8.6, 7.4)
+BRIG_BOLT = ("robotics", 6.4, 5.6)
+BRIG_BUNK = (-0.6, 1.9)          # against the north-west wall
+BRIG_SANITARY = (3.3, 0.55)       # against the north-east wall
+
+
+def brig_cell_solids(locked=False):
+    """Solid boxes (cx, cy, hx, hy) for the barred front and the partition bulkhead.
+
+    The cell door gap in the barred front is open until the force-field is locked.
+    """
+    c = BRIG_CELL
+    t = 0.14
+    y1, d0, d1, x1 = c["y1"], c["door0"], c["door1"], c["x1"]
+    out = [
+        (d0 / 2, y1, d0 / 2, t),
+        ((d1 + x1) / 2, y1, (x1 - d1) / 2, t),
+    ]
+    if locked:
+        out.append(((d0 + d1) / 2, y1, (d1 - d0) / 2, t))
+    p = BRIG_PART
+    out.append(((p["x0"] + p["x1"]) / 2, (p["y0"] + p["y1"]) / 2,
+                (p["x1"] - p["x0"]) / 2, (p["y1"] - p["y0"]) / 2))
+    # cell furniture
+    bx, by = BRIG_BUNK
+    out.append((bx, by, 0.5, 1.05))
+    sx, sy = BRIG_SANITARY
+    out.append((sx, sy, 0.55, 0.5))
+    return out
+
+
+def in_brig_cell(x, y, margin=0.0):
+    c = BRIG_CELL
+    return c["x0"] + margin < x < c["x1"] - margin and c["y0"] + margin < y < c["y1"] - margin

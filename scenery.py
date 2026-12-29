@@ -465,6 +465,30 @@ def plant(s, v, x, y, t):
         pygame.draw.ellipse(s, (70, 180, 90), (cx + dx - 6, cy + dy - 5, 12, 9))
 
 
+
+_BRIG_CONSOLE_IMG = None
+
+
+def brig_console(s, v, x, y, t):
+    global _BRIG_CONSOLE_IMG
+    if _BRIG_CONSOLE_IMG is None:
+        import os
+        src = pygame.image.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "sprites", "brig_console.png")).convert_alpha()
+        h = 104
+        _BRIG_CONSOLE_IMG = pygame.transform.smoothscale(src, (int(round(src.get_width() * h / src.get_height())), h))
+    shadow(s, v, x, y, 0.55, 0.4)
+    img = _BRIG_CONSOLE_IMG
+    sx, sy = v.p(x, y)
+    s.blit(img, (sx - img.get_width() / 2, sy + 8 - img.get_height()))
+    return
+    box(s, v, x - 0.48, y - 0.34, x + 0.42, y + 0.32, 0, 34, (70, 78, 96), top=(110, 120, 140))
+    box(s, v, x - 0.36, y - 0.24, x + 0.30, y + 0.18, 34, 40, (30, 40, 60), top=(40, 70, 90))
+    sx, sy = v.p(x, y, 42)
+    pulse = 0.5 + 0.5 * math.sin(t * 4)
+    pygame.draw.circle(s, (255, int(80 + 80 * pulse), 60), (int(sx), int(sy)), 4)
+    pygame.draw.circle(s, (80, 230, 140), (int(sx + 10), int(sy + 4)), 3)
+
+
 PROPS = {
     "mess_table": mess_table,
     "galley_counter": galley_counter,
@@ -490,6 +514,7 @@ PROPS = {
     "sensor_dish": sensor_dish,
     "robot_pod": robot_pod,
     "plant": plant,
+    "brig_console": brig_console,
 }
 
 

@@ -38,7 +38,7 @@ STYLE_NAMES = {
 # Room -> floor style, by role.
 ROOM_FLOORS = {
     # command / bridge deck
-    "bridge": "command", "astrogation": "command", "captains": "command", "sensor_dome": "command",
+    "bridge": "command", "astrogation": "command", "captains": "command", "brig": "command", "sensor_dome": "command",
     # industrial grating
     "engineering": "grating", "reactor": "grating", "hyperspace": "grating", "coolant": "grating",
     "battery": "grating", "port_nacelle": "grating", "sb_nacelle": "grating",

@@ -84,9 +84,9 @@ PART_SHORT = {
 KIND_TOTAL = {k: sum(1 for s in ship.SYSTEMS.values() if s["kind"] == k) for k in KIND_LABEL}
 
 ALIEN_INFO = {
-    "crab": dict(sprite="alien_crab", speed=1.5, name="conduit crab"),
-    "jelly": dict(sprite="alien_jelly", speed=1.0, name="jelly-spore", flies=True),
-    "gremlin": dict(sprite="alien_gremlin", speed=1.8, name="star-gremlin"),
+    "crab": dict(sprite="alien_crab", speed=1.5, name="conduit crab", fps=7.0),
+    "jelly": dict(sprite="alien_jelly", speed=1.0, name="jelly-spore", flies=True, fps=4.5),
+    "gremlin": dict(sprite="alien_gremlin", speed=1.8, name="star-gremlin", fps=6.0),
 }
 
 MAP_SHORT = {
@@ -180,6 +180,21 @@ class Art:
                 self.chars[(c, d, "walk")] = [sc(fr) for fr in frames]
                 ax, ay = meta["facings"][d]["anchor"]
                 self.anchor[(c, d)] = (ax * scale, ay * scale)
+        self.alien_frames = {}
+        for species, info in ALIEN_INFO.items():
+            frames = []
+            i = 0
+            while True:
+                fp = os.path.join(SPRITE_DIR, f"{info['sprite']}_{i}.png")
+                if not os.path.exists(fp):
+                    break
+                frames.append(pygame.image.load(fp).convert_alpha())
+                i += 1
+            self.alien_frames[species] = frames
+        self.crest = None
+        cp = os.path.join(ART_DIR, "rsf_crest.png")
+        if os.path.exists(cp):
+            self.crest = pygame.image.load(cp).convert_alpha()
         self.title = None
         tp = os.path.join(ART_DIR, "title_ship.jpg")
         if os.path.exists(tp):
@@ -261,6 +276,436 @@ class PatrolRobot:
 
 
 # ----------------------------------------------------------------------------------------------
+
+GIBBERISH = (
+    "BZZT-KRRK!", "VRRP 0x??", "KLONK-EEE!", "0101 ERR?", "WHRRR-ZZT",
+    "GL1TCH//", "NZZK POP", "ERR-BEEP", "KRZZT 404", "BLRP-TKTK",
+    "ZZAP? NO", "FZZT-OOK", "RBT MAL-", "QWER-ZZ", "PING? PONG!",
+)
+
+
+class RunawayRobot:
+    """A malfunctioning robot that wanders the whole ship, even rooms the player is not in.
+
+    It paths from room to room through the doors, sparks and glitches, babbles gibberish,
+    and is solid, so it gets in the way. It never hurts the player.
+    """
+
+    R = 0.36
+
+    def __init__(self, room, x, y, rng):
+        self.room = room
+        self.x, self.y = x, y
+        self.rng = rng
+        self.t = 0.0
+        self.route = []          # rooms still to visit, next first
+        self.target = None       # (x, y) local goal
+        self.path = []           # local waypoints
+        self.goal_kind = None    # "door" or "wander"
+        self.next_room = None
+        self.exit_side = None
+        self.say_t = rng.uniform(1.0, 2.5)
+        self.bubble = ""
+        self.bubble_t = 0.0
+        self.babble = 0
+        self.stuck_t = 0.0
+        self.follow_detour = 0.0
+        self.glitch_t = 0.0
+        self.facing = 1
+        self.visited = {room}
+        self.speed = 1.15
+
+    # -------------------------------------------------------------- routing
+    def _choose_route(self, game):
+        rooms = [rid for rid in ship.reachable(ship.START_ROOM, unlocked=game.unlocked) if rid != self.room]
+        if not rooms:
+            self.route = []
+            return
+        goal = self.rng.choice(rooms)
+        path = ship.path(self.room, goal, unlocked=game.unlocked) or []
+        self.route = path[1:]
+
+    def _door_point(self, rid, side, inset=0.62):
+        room = ship.ROOMS[rid]
+        a, b = room.door_span(side)
+        mid = (a + b) / 2
+        if side == "N":
+            return mid, inset
+        if side == "S":
+            return mid, room.h - inset
+        if side == "W":
+            return inset, mid
+        return room.w - inset, mid
+
+    def _side_to(self, rid, nxt):
+        for side, (b, _) in ship.ROOMS[rid].doors.items():
+            if b == nxt:
+                return side
+        return None
+
+    def _free(self, game, rid, x, y):
+        saved = game.runaway
+        game.runaway = None
+        try:
+            # aliens=False so doorway arrival tiles stay usable; the robot has to reach the doors
+            return not game.blocked(rid, x, y, self.R, aliens=False, ignore_robots=True)
+        finally:
+            game.runaway = saved
+
+    def _plan_local(self, game, tx, ty):
+        """Coarse grid path from the robot to (tx, ty) inside its room."""
+        rid = self.room
+        room = ship.ROOMS[rid]
+        step = 0.32
+        nx = max(2, int(room.w / step))
+        ny = max(2, int(room.h / step))
+
+        def cell(x, y):
+            return (min(nx - 1, max(0, int(x / step))), min(ny - 1, max(0, int(y / step))))
+
+        def pos(c):
+            return (c[0] + 0.5) * step, (c[1] + 0.5) * step
+
+        start = cell(self.x, self.y)
+        goal = cell(tx, ty)
+        free = set()
+        for i in range(nx):
+            for j in range(ny):
+                x, y = pos((i, j))
+                if self._free(game, rid, x, y):
+                    free.add((i, j))
+        free.add(start)
+        if goal not in free:
+            # nearest free cell to the goal
+            best, bd = None, 1e9
+            for c in free:
+                x, y = pos(c)
+                d = math.hypot(x - tx, y - ty)
+                if d < bd:
+                    best, bd = c, d
+            if best is None:
+                self.path = [(tx, ty)]
+                return
+            goal = best
+        prev = {start: None}
+        q = [start]
+        while q:
+            cur = q.pop(0)
+            if cur == goal:
+                break
+            i, j = cur
+            for c in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+                if c in free and c not in prev and 0 <= c[0] < nx and 0 <= c[1] < ny:
+                    prev[c] = cur
+                    q.append(c)
+        if goal not in prev:
+            self.path = [(tx, ty)]
+            return
+        cells = []
+        cur = goal
+        while cur is not None:
+            cells.append(cur)
+            cur = prev[cur]
+        cells.reverse()
+        pts = [pos(c) for c in cells[1:]]
+        pts.append((tx, ty))
+        self.path = pts
+
+    def _set_goal(self, game):
+        if not self.route:
+            self._choose_route(game)
+        if self.route:
+            nxt = self.route[0]
+            side = self._side_to(self.room, nxt)
+            if side is None or (side in ship.ROOMS[self.room].locked and not game.unlocked):
+                self.route = []
+                self._choose_route(game)
+                if not self.route:
+                    self._wander(game)
+                    return
+                nxt = self.route[0]
+                side = self._side_to(self.room, nxt)
+            self.next_room = nxt
+            self.exit_side = side
+            self.target = self._door_point(self.room, side)
+            self.goal_kind = "door"
+        else:
+            self._wander(game)
+            return
+        self._plan_local(game, *self.target)
+
+    def _wander(self, game):
+        room = ship.ROOMS[self.room]
+        for _ in range(30):
+            x = self.rng.uniform(1.0, room.w - 1.0)
+            y = self.rng.uniform(1.0, room.h - 1.0)
+            if self._free(game, self.room, x, y):
+                self.target = (x, y)
+                self.goal_kind = "wander"
+                self._plan_local(game, x, y)
+                return
+        self.target = (self.x, self.y)
+        self.path = []
+        self.goal_kind = "wander"
+
+    def _cross(self, game):
+        nxt = self.next_room
+        side = self.exit_side
+        if nxt is None or side is None:
+            self.route = []
+            return
+        target_side = ship.ROOMS[self.room].doors[side][1]
+        self.room = nxt
+        self.visited.add(nxt)
+        self.x, self.y = self._door_point(nxt, target_side, inset=0.8)
+        if self.route and self.route[0] == nxt:
+            self.route.pop(0)
+        self.next_room = None
+        self.exit_side = None
+        self.path = []
+        self.target = None
+        # sometimes linger and potter about before moving on
+        if not getattr(game, "bolt_fitted", False) and self.rng.random() < 0.45:
+            self._wander(game)
+
+    def update(self, dt, game):
+        self.t += dt
+        if getattr(game, "brig_locked", False) or getattr(game, "robot_held", False):
+            self._stay_in_cell(dt, game)
+            return
+        if getattr(game, "bolt_fitted", False):
+            self._follow_player(dt, game)
+            self._babble(dt, game)
+            return
+        self.glitch_t = max(0.0, self.glitch_t - dt)
+        if self.rng.random() < dt * 0.7:
+            self.glitch_t = self.rng.uniform(0.08, 0.22)
+        self.bubble_t = max(0.0, self.bubble_t - dt)
+        self.say_t -= dt
+        if self.say_t <= 0:
+            self.say_t = self.rng.uniform(2.2, 4.2)
+            self.bubble = self.rng.choice(GIBBERISH)
+            self.bubble_t = 1.8
+            self.babble = self.rng.randrange(3)
+            if self.room == game.room_id and game.state == "play":
+                game.snd.play(f"robot_babble_{self.babble}", 0.55)
+
+        if self.target is None or (not self.path and self.goal_kind != "door"):
+            self._set_goal(game)
+        if not self.path:
+            if self.goal_kind == "door" and self.target and math.hypot(self.target[0] - self.x, self.target[1] - self.y) < 0.7:
+                self._cross(game)
+            else:
+                self.target = None
+            return
+
+        tx, ty = self.path[0]
+        dx, dy = tx - self.x, ty - self.y
+        dist = math.hypot(dx, dy)
+        if dist < 0.12:
+            self.path.pop(0)
+            if not self.path and self.goal_kind == "door":
+                self._cross(game)
+            elif not self.path:
+                self.target = None
+            return
+        sp = self.speed * (1.35 if self.glitch_t > 0 else 1.0)
+        step = min(dist, sp * dt)
+        nx = self.x + dx / dist * step
+        ny = self.y + dy / dist * step
+        if abs(dx) > 0.05:
+            self.facing = 1 if dx - dy > 0 else -1
+        moved = False
+        if self._free(game, self.room, nx, ny) or self.goal_kind == "door":
+            # near a door the lane is kept clear; still refuse props
+            if self._free(game, self.room, nx, self.y):
+                self.x = nx
+                moved = True
+            if self._free(game, self.room, self.x, ny):
+                self.y = ny
+                moved = True
+        if not moved:
+            self.stuck_t += dt
+            if self.stuck_t > 0.6:
+                self.stuck_t = 0.0
+                self.path = []
+                self.target = None
+                self.route = []
+        else:
+            self.stuck_t = 0.0
+        self._shove(game)
+
+    def _shove(self, game):
+        if self.room != game.room_id or game.state != "play":
+            return
+        dx, dy = game.px - self.x, game.py - self.y
+        d = math.hypot(dx, dy)
+        need = self.R + PLAYER_R + 0.02
+        if d >= need:
+            return
+        if d < 1e-3:
+            dx, dy, d = 1.0, 0.0, 1.0
+        push = need - d
+        ux, uy = dx / d, dy / d
+        px, py = game.px + ux * push, game.py + uy * push
+        if not game.blocked(game.room_id, px, py):
+            game.px, game.py = px, py
+        else:
+            # player is against something; step the robot back instead
+            bx, by = self.x - ux * push, self.y - uy * push
+            if self._free(game, self.room, bx, by):
+                self.x, self.y = bx, by
+
+
+
+    def _babble(self, dt, game):
+        self.glitch_t = max(0.0, self.glitch_t - dt)
+        if self.rng.random() < dt * 0.7:
+            self.glitch_t = self.rng.uniform(0.08, 0.22)
+        self.bubble_t = max(0.0, self.bubble_t - dt)
+        self.say_t -= dt
+        if self.say_t <= 0:
+            self.say_t = self.rng.uniform(2.2, 4.2)
+            self.bubble = self.rng.choice(GIBBERISH)
+            self.bubble_t = 1.8
+            self.babble = self.rng.randrange(3)
+            if self.room == game.room_id and game.state == "play":
+                game.snd.play(f"robot_babble_{self.babble}", 0.55)
+
+    def _stay_in_cell(self, dt, game):
+        self.room = "brig"
+        self._babble(dt, game)
+        # potter about inside the cell, never leaving it
+        c = ship.BRIG_CELL
+        if self.target is None or not self.path:
+            for _ in range(20):
+                x = self.rng.uniform(c["x0"] + 1.6, c["x1"] - 1.8)
+                y = self.rng.uniform(c["y0"] + 1.4, c["y1"] - 1.8)
+                if ship.in_brig_cell(x, y, 0.4):
+                    self.target = (x, y)
+                    self.path = [(x, y)]
+                    break
+            else:
+                self.path = []
+                return
+        if self.y > c["y1"] - 1.3:
+            # drift back from the cell door so the doorway never stays blocked
+            self.target = (self.x, c["y1"] - 2.0)
+            self.path = [self.target]
+        tx, ty = self.path[0]
+        dx, dy = tx - self.x, ty - self.y
+        dist = math.hypot(dx, dy)
+        if dist < 0.1:
+            self.path = []
+            self.target = None
+            return
+        step = min(dist, 0.55 * dt)
+        nx = self.x + dx / dist * step
+        ny = self.y + dy / dist * step
+        if ship.in_brig_cell(nx, ny, 0.38) or (ship.in_brig_cell(nx, ny, 0.05) and ny < self.y):
+            self.x, self.y = nx, ny
+        else:
+            self.path = []
+            self.target = None
+
+    def _step_toward(self, game, tx, ty, dt, speed=None):
+        dx, dy = tx - self.x, ty - self.y
+        dist = math.hypot(dx, dy)
+        if dist < 0.08:
+            return True
+        sp = self.speed if speed is None else speed
+        step = min(dist, sp * dt)
+        nx = self.x + dx / dist * step
+        ny = self.y + dy / dist * step
+        if abs(dx) > 0.05:
+            self.facing = 1 if dx - dy > 0 else -1
+        moved = False
+        if self._free(game, self.room, nx, self.y):
+            self.x = nx
+            moved = True
+        if self._free(game, self.room, self.x, ny):
+            self.y = ny
+            moved = True
+        return moved
+
+    def _line_blocked(self, game, tx, ty):
+        """True if the straight line from the robot to (tx, ty) crosses a solid."""
+        dist = math.hypot(tx - self.x, ty - self.y)
+        n = max(1, int(dist / 0.12))
+        for i in range(1, n):
+            x = self.x + (tx - self.x) * i / n
+            y = self.y + (ty - self.y) * i / n
+            if not self._free(game, self.room, x, y):
+                return True
+        return False
+
+    def _follow_player(self, dt, game):
+        """Bolted: trail the player through the ship, then wait once inside the cell."""
+        if self.room == "brig" and ship.in_brig_cell(self.x, self.y, 0.15):
+            game.robot_held = True
+            game.say("The runaway robot is inside the cell! Use the security console to lock it in.", 3.6)
+            self.target = None
+            self.path = []
+            return
+        if self.room == game.room_id:
+            d = math.hypot(game.px - self.x, game.py - self.y)
+            if d > 0.95:
+                if self.room == "brig" and self.follow_detour > 0 and self.goal_kind == "trail" and self.path:
+                    moved = False          # keep following the detour instead of pushing into the wall
+                else:
+                    moved = self._step_toward(game, game.px, game.py, dt, 1.55)
+                if self.room == "brig" and self._line_blocked(game, game.px, game.py):
+                    moved = False          # sliding along the partition still counts as moving, but the way is blocked
+                if self.room == "brig" and (not moved or self.follow_detour > 0):
+                    # the partition and bars can stand between the robot and the player:
+                    # walk a planned route round them instead of pushing straight at the player
+                    self.follow_detour = 0.8 if not moved else max(0.0, self.follow_detour - dt)
+                    if (not self.path or self.goal_kind != "trail" or self.target is None
+                            or math.hypot(self.target[0] - game.px, self.target[1] - game.py) > 0.6):
+                        self.goal_kind = "trail"
+                        self.target = (game.px, game.py)
+                        self._plan_local(game, game.px, game.py)
+                    if self.path:
+                        wx, wy = self.path[0]
+                        if math.hypot(wx - self.x, wy - self.y) < 0.12:
+                            self.path.pop(0)
+                        else:
+                            self._step_toward(game, wx, wy, dt, 1.55)
+                elif self.room != "brig":
+                    self.follow_detour = 0.0
+            self._shove(game)
+            return
+        # head for the door that leads towards the player's room
+        route = ship.path(self.room, game.room_id, unlocked=game.unlocked) or []
+        if len(route) < 2:
+            return
+        nxt = route[1]
+        side = self._side_to(self.room, nxt)
+        if side is None:
+            return
+        tx, ty = self._door_point(self.room, side)
+        if math.hypot(tx - self.x, ty - self.y) < 0.55:
+            self.next_room = nxt
+            self.exit_side = side
+            self.route = route[1:]
+            self._cross(game)
+            return
+        if (not self.path or self.goal_kind != "follow" or self.next_room != nxt
+                or self.target is None or math.hypot(self.target[0] - tx, self.target[1] - ty) > 0.2):
+            self.goal_kind = "follow"
+            self.next_room = nxt
+            self.exit_side = side
+            self.target = (tx, ty)
+            self._plan_local(game, tx, ty)
+        if self.path:
+            wx, wy = self.path[0]
+            if math.hypot(wx - self.x, wy - self.y) < 0.12:
+                self.path.pop(0)
+            else:
+                self._step_toward(game, wx, wy, dt, 1.55)
+        else:
+            self._step_toward(game, tx, ty, dt, 1.55)
+
 class Game:
     def __init__(self, screen, headless=False):
         self.screen = screen
@@ -346,6 +791,12 @@ class Game:
         for rid, lst in ship.ALIENS.items():
             self.aliens[rid] = [Alien(sp, x, y, self.rng) for sp, x, y in lst]
         self.robots = []
+        self.runaway = self.spawn_runaway()
+        self.brig_locked = False
+        self.bolt_taken = False
+        self.bolt_fitted = False
+        self.robot_held = False
+        self.brig_done = False
         self.effects = []
         self.healed_here = False
         self.warn_t = 0.0
@@ -465,11 +916,10 @@ class Game:
     @staticmethod
     def arrival_point(room, side):
         """Where a player stands just after entering through the door on this side."""
-        mid_x = (room.door_span("N")[0] + room.door_span("N")[1]) / 2
-        mid_y = (room.door_span("W")[0] + room.door_span("W")[1]) / 2
+        mid_ns = lambda sd: sum(room.door_span(sd)) / 2
         inset = 0.75
-        return {"N": (mid_x, inset), "S": (mid_x, room.h - inset),
-                "W": (inset, mid_y), "E": (room.w - inset, mid_y)}[side]
+        return {"N": (mid_ns("N"), inset), "S": (mid_ns("S"), room.h - inset),
+                "W": (inset, mid_ns("W")), "E": (room.w - inset, mid_ns("E"))}[side]
 
     def near_arrival(self, room, x, y, clear=None):
         clear = ALIEN_DOOR_CLEAR if clear is None else clear
@@ -480,32 +930,57 @@ class Game:
         return False
 
     # ---------------------------------------------------------------- collision
+    @staticmethod
+    def collide_box(kind):
+        """Collision box (offset x, offset y, half width, half depth) for a solid prop."""
+        box = ship.COLLIDE.get(kind)
+        if box is not None:
+            return box
+        hx, hy = ship.FOOT[kind]
+        return 0.0, 0.0, hx, hy
+
+    def spawn_runaway(self):
+        """Put the runaway robot in a room away from the crew quarters start."""
+        for rid in ("robotics", "cargo", "engineering", "galley"):
+            if rid not in ship.ROOMS or rid == ship.START_ROOM:
+                continue
+            room = ship.ROOMS[rid]
+            for x, y in ((room.w / 2, room.h / 2), (room.w / 2 + 1, room.h / 2), (2.0, 2.0)):
+                if not self.blocked(rid, x, y, RunawayRobot.R, aliens=True):
+                    return RunawayRobot(rid, x, y, self.rng)
+        room = ship.ROOMS[ship.START_ROOM]
+        return RunawayRobot(ship.START_ROOM, room.w / 2, 1.5, self.rng)
+
     def solids(self, rid):
         room = ship.ROOMS[rid]
         out = []
         for t, x, y in ship.PROPS.get(rid, []):
-            hx, hy = ship.FOOT[t]
-            out.append((x, y, hx, hy))
+            ox, oy, hx, hy = self.collide_box(t)
+            out.append((x + ox, y + oy, hx, hy))
         for sid, s in ship.SYSTEMS.items():
             if s["room"] == rid and s["kind"] != "robot":
-                hx, hy = ship.FOOT["system"]
-                out.append((s["pos"][0], s["pos"][1], hx, hy))
+                ox, oy, hx, hy = self.collide_box("system")
+                out.append((s["pos"][0] + ox, s["pos"][1] + oy, hx, hy))
             elif s["room"] == rid and s["kind"] == "robot" and not self.fixed[sid]:
-                hx, hy = ship.FOOT["robot"]
-                out.append((s["pos"][0], s["pos"][1], hx, hy))
+                x, y = self.system_pos(sid)
+                ox, oy, hx, hy = self.collide_box("robot")
+                out.append((x + ox, y + oy, hx, hy))
+        if rid == "brig":
+            out.extend(ship.brig_cell_solids(getattr(self, "brig_locked", False)))
         return out
 
     def blocked(self, rid, x, y, r=PLAYER_R, aliens=False, ignore_robots=False):
         room = ship.ROOMS[rid]
         m = 0.22 + r * 0.5
-        in_door_x = lambda: room.door_span("N")[0] + 0.15 < x < room.door_span("N")[1] - 0.15
-        in_door_y = lambda: room.door_span("W")[0] + 0.15 < y < room.door_span("W")[1] - 0.15
+        def in_span(sd, c):
+            a, b = room.door_span(sd)
+            return a + 0.15 < c < b - 0.15
         # allow passing through open doorways (negative margin) for the player
         def edge_ok(side, coord, limit_low):
             if side in room.doors and self.door_open(room, side) and not aliens:
                 if side in ("N", "S"):
-                    return in_door_x()
-                return in_door_y()
+                    return in_span(side, x)
+                return in_span(side, y)
             return False
         if x < m and not (edge_ok("W", x, True)):
             return True
@@ -521,6 +996,10 @@ class Game:
             return True
         for sx, sy, hx, hy in self.solids(rid):
             if abs(x - sx) < hx + r and abs(y - sy) < hy + r:
+                return True
+        rb = getattr(self, "runaway", None)
+        if rb is not None and rb.room == rid and not ignore_robots:
+            if abs(x - rb.x) < rb.R + r and abs(y - rb.y) < rb.R + r:
                 return True
         if aliens and self.near_arrival(room, x, y):
             # aliens and patrolling robots never camp on a doorway arrival tile
@@ -652,7 +1131,59 @@ class Game:
                 return "pod"
         return None
 
+    def near_bolt(self):
+        if self.bolt_taken:
+            return False
+        room, x, y = ship.BRIG_BOLT
+        return self.room_id == room and math.hypot(self.px - x, self.py - y) < 0.9
+
+    def near_runaway(self):
+        rb = self.runaway
+        if rb is None or rb.room != self.room_id or self.brig_locked:
+            return False
+        return math.hypot(self.px - rb.x, self.py - rb.y) < 1.15
+
+    def near_brig_console(self):
+        if self.room_id != "brig":
+            return False
+        x, y = ship.BRIG_CONSOLE
+        return math.hypot(self.px - x, self.py - y) < 1.25
+
     def action(self):
+        if self.near_bolt():
+            self.bolt_taken = True
+            self.score += 20
+            self.popup("+20")
+            self.snd.play("pickup")
+            self.say("Picked up the restraining bolt. Fit it to the runaway robot to make it follow you.", 3.6)
+            return
+        if self.bolt_taken and not self.bolt_fitted and self.near_runaway():
+            self.bolt_fitted = True
+            self.snd.play("repair_robot")
+            self.say("Restraining bolt fitted! The runaway robot will follow you. Lead it into the Brig.", 3.8)
+            return
+        if self.near_brig_console():
+            if self.brig_locked:
+                self.say("The cell is locked. The runaway robot is safely in the Brig.", 2.6)
+                return
+            rb = self.runaway
+            inside = rb is not None and rb.room == "brig" and ship.in_brig_cell(rb.x, rb.y, 0.05)
+            if not inside:
+                self.snd.play("deny")
+                self.say("The cell is empty. Lead the runaway robot inside first.", 2.8)
+                return
+            if ship.in_brig_cell(self.px, self.py, -0.1):
+                self.snd.play("deny")
+                self.say("Step out of the cell before locking the force-field.", 2.6)
+                return
+            self.brig_locked = True
+            self.robot_held = True
+            self.brig_done = True
+            self.score += 250
+            self.popup("+250", (140, 255, 170))
+            self.snd.play("unlock")
+            self.say("Force-field locked! The runaway robot is secured in the Brig.", 4.0)
+            return
         p = self.near_part()
         if p is not None:
             if len(self.inv) >= CARRY_MAX:
@@ -744,6 +1275,14 @@ class Game:
         self.say("Nothing to pick up or repair here.", 1.2)
 
     def prompt(self):
+        if self.near_bolt():
+            return f"[{self.btn('X', 'SPACE')}] Pick up the restraining bolt"
+        if self.bolt_taken and not self.bolt_fitted and self.near_runaway():
+            return f"[{self.btn('X', 'SPACE')}] Fit the restraining bolt"
+        if self.near_brig_console():
+            if self.brig_locked:
+                return "Brig cell: LOCKED"
+            return f"[{self.btn('X', 'SPACE')}] Lock the brig cell"
         p = self.near_part()
         if p is not None:
             return f"[{self.btn('X', 'SPACE')}] Pick up {ship.PART_NAMES[p['part']]}"
@@ -827,6 +1366,8 @@ class Game:
             a.update(dt, self, self.room_id)
         for rb in self.robots:
             rb.update(dt, self)
+        if getattr(self, "runaway", None) is not None:
+            self.runaway.update(dt, self)
         self.chirp_t -= dt
         if self.aliens.get(self.room_id) and self.chirp_t <= 0 and getattr(self.snd, "rooms", None) is None:
             self.snd.play("chirp", 0.35)
@@ -928,6 +1469,8 @@ class Game:
             # slide along the angled prow bulkheads instead of stopping dead
             if bridge.slide_along_bow(self, self.room_id, want_dx, want_dy):
                 moved += math.hypot(want_dx, want_dy)
+        if moved == 0.0 and (want_dx or want_dy):
+            self.push_runaway(want_dx, want_dy, dt)
         if moved > 0:
             self.walk_phase += moved / 1.1
             self.step_credit += moved
@@ -976,6 +1519,37 @@ class Game:
                         self.py = ny
         return dx, dy
 
+
+    def push_runaway(self, want_dx, want_dy, dt):
+        """If the player walks into the runaway robot, it steps aside rather than sealing the way."""
+        rb = self.runaway
+        if rb is None or rb.room != self.room_id or self.brig_locked:
+            return
+        n = math.hypot(want_dx, want_dy)
+        if n < 1e-6:
+            return
+        ux, uy = want_dx / n, want_dy / n
+        # only if the robot is the thing in the way
+        nx, ny = self.px + ux * 0.12, self.py + uy * 0.12
+        if abs(nx - rb.x) >= rb.R + PLAYER_R and abs(ny - rb.y) >= rb.R + PLAYER_R:
+            return
+        push = PLAYER_SPEED * dt
+        order = ((ux, uy), (-uy, ux), (uy, -ux))
+        if self.robot_held:
+            # beside the cell door, nudge the waiting robot sideways first so the doorway stays clear
+            order = ((-uy, ux), (uy, -ux), (ux, uy))
+        for sx, sy in order:
+            bx, by = rb.x + sx * push * 1.4, rb.y + sy * push * 1.4
+            saved = self.runaway
+            self.runaway = None
+            free = not self.blocked(rb.room, bx, by, rb.R)
+            self.runaway = saved
+            if free and self.robot_held and not ship.in_brig_cell(bx, by, 0.02):
+                free = False          # a waiting robot can be nudged aside, but stays in its cell
+            if free:
+                rb.x, rb.y = bx, by
+                return
+
     def check_exit(self):
         room = self.room
         side = None
@@ -998,8 +1572,8 @@ class Game:
         self.room_id = target
         room = self.room
         a, b = room.door_span(tside)
-        mid_x = (room.door_span("N")[0] + room.door_span("N")[1]) / 2
-        mid_y = (room.door_span("W")[0] + room.door_span("W")[1]) / 2
+        mid_x = (a + b) / 2
+        mid_y = (a + b) / 2
         inset = 0.75
         if tside == "N":
             self.px, self.py = mid_x, inset
@@ -1711,6 +2285,8 @@ class Game:
             self.draw_core_pulse(v, rid, t)
         if rid == "pod_bay_doors":
             podbay.draw_live(self.screen, v, room, t)
+        if rid == "brig":
+            self.draw_brig(v, t)
         items = []   # (depth, fn)
         for kind, x, y in ship.PROPS.get(rid, []):
             if kind == "hyperdrive":
@@ -1726,8 +2302,14 @@ class Game:
         for p in self.parts:
             if not p["taken"] and p["room"] == rid:
                 items.append((p["x"] + p["y"] - 0.2, lambda p=p: self.draw_part(v, p, t)))
+        if rid == ship.BRIG_BOLT[0] and not self.bolt_taken:
+            bx, by = ship.BRIG_BOLT[1], ship.BRIG_BOLT[2]
+            items.append((bx + by - 0.2, lambda bx=bx, by=by: self.draw_bolt(v, bx, by, t)))
         for a in self.aliens.get(rid, []):
             items.append((a.x + a.y, lambda a=a: self.draw_alien(v, a, t)))
+        rb = getattr(self, "runaway", None)
+        if rb is not None and rb.room == rid:
+            items.append((rb.x + rb.y, lambda rb=rb: self.draw_runaway(v, rb, t)))
         for x, y, sid in ship.SPARKS.get(rid, []):
             if not self.fixed[sid]:
                 items.append((x + y - 0.5, lambda x=x, y=y: self.draw_spark_hazard(v, x, y, t)))
@@ -1740,6 +2322,8 @@ class Game:
             self.draw_player(v)
             if rid == "hyperspace":
                 self.occlude_player_with_hyperdrive(v)
+        if rid == "brig":
+            self.occlude_brig_front(v, t)
         # front-wall blast doors sit on the near edges; drawn after the props and the
         # player so the character is seen through the translucent near-side doors, like
         # foreground walls in an isometric view. Effects, popups, prompts, the HUD and
@@ -1998,9 +2582,18 @@ class Game:
             pygame.draw.line(self.screen, (255, 255, 255), (gx - 5, gy), (gx + 5, gy), 1)
             pygame.draw.line(self.screen, (255, 255, 255), (gx, gy - 5), (gx, gy + 5), 1)
 
+    def alien_frame(self, a):
+        """Painted animation frame for an alien, cycling on its own clock."""
+        info = ALIEN_INFO[a.species]
+        frames = self.art.alien_frames.get(a.species)
+        if not frames:
+            return self.art.spr[info["sprite"]]
+        rate = info.get("fps", 6.0) * (0.45 if a.calm > 0 else 1.0)
+        return frames[int(a.t * rate) % len(frames)]
+
     def draw_alien(self, v, a, t):
         info = ALIEN_INFO[a.species]
-        img = self.art.spr[info["sprite"]]
+        img = self.alien_frame(a)
         sx, sy = v.p(a.x, a.y)
         if info.get("flies"):
             lift = 26 + math.sin(a.t * 2.5) * 6
@@ -2015,12 +2608,342 @@ class Game:
             img.fill((150, 170, 255, 255), special_flags=pygame.BLEND_RGBA_MULT)
         self.blit_bottom(img, sx, sy + 4, lift)
 
+
+    def draw_objective(self):
+        if self.state not in ("play", "map", "pause"):
+            return
+        if self.brig_done:
+            text = "Objective complete: runaway robot secured in the Brig"
+            col = (140, 255, 170)
+        elif self.bolt_fitted:
+            text = "Objective: lead the runaway robot into the Brig cell"
+            col = (255, 220, 120)
+        elif self.bolt_taken:
+            text = "Objective: fit the restraining bolt to the runaway robot"
+            col = (255, 220, 120)
+        else:
+            text = "Objective: trap the runaway robot in the Brig"
+            col = (255, 220, 120)
+        img = self.fonts["smallb"].render(text, True, col)
+        r = img.get_rect(bottomleft=(16, H - BOTTOM_H - 12))
+        box = r.inflate(16, 8)
+        plate = pygame.Surface(box.size, pygame.SRCALPHA)
+        pygame.draw.rect(plate, (8, 12, 26, 190), plate.get_rect(), border_radius=6)
+        pygame.draw.rect(plate, col, plate.get_rect(), 1, border_radius=6)
+        self.screen.blit(plate, box)
+        self.screen.blit(img, r)
+
+    def draw_bolt(self, v, x, y, t):
+        sx, sy = v.p(x, y)
+        bob = math.sin(t * 3) * 2
+        pygame.draw.ellipse(self.screen, (20, 22, 30), (sx - 12, sy - 5, 24, 10))
+        pygame.draw.circle(self.screen, (210, 180, 70), (int(sx), int(sy - 10 + bob)), 8)
+        pygame.draw.circle(self.screen, (255, 230, 140), (int(sx - 2), int(sy - 12 + bob)), 3)
+        pygame.draw.rect(self.screen, (180, 60, 50), (sx - 3, sy - 8 + bob, 6, 5))
+
+
+    def brig_sprite(self, name, height):
+        key = ("_brig_spr", name, height)
+        img = self.__dict__.get(key)
+        if img is None:
+            src = self.art.spr[name]
+            w = max(1, int(round(src.get_width() * height / src.get_height())))
+            img = pygame.transform.smoothscale(src, (w, int(height)))
+            self.__dict__[key] = img
+        return img
+
+    def draw_brig_partition(self, v):
+        """Solid bulkhead forming the starboard side of the cell, same height and style as the room walls."""
+        import scenery
+        p = ship.BRIG_PART
+        st = ship.STYLES["brig"]
+        wc = st["wall"]
+        x0, x1, y0, y1 = p["x0"], p["x1"], p["y0"], p["y1"]
+        scenery.box(self.screen, v, x0, y0, x1, y1, 0, WALL_H, wc, top=shade(wc, 1.22),
+                    outline=shade(wc, 0.45), k_left=0.72, k_right=0.95)
+        # panel lines on the guard face (+x) and the near end (+y)
+        t = 1.0
+        while t < y1 - 0.3:
+            a0 = v.p(x1, t, WALL_H)
+            a1 = v.p(x1, t, 0)
+            pygame.draw.line(self.screen, shade(wc, 0.72), a0, a1, 1)
+            t += 1.0
+        # kick plate and mid rail on both visible faces
+        for z, th, k in ((0, 14, 0.62), (30, 3, 1.0)):
+            col = shade(wc, k) if th > 4 else shade(st["trim"], 0.95)
+            band = [v.p(x1, y0, z + th), v.p(x1, y1, z + th), v.p(x1, y1, z), v.p(x1, y0, z)]
+            pygame.draw.polygon(self.screen, col, band)
+            band = [v.p(x0, y1, z + th), v.p(x1, y1, z + th), v.p(x1, y1, z), v.p(x0, y1, z)]
+            pygame.draw.polygon(self.screen, shade(col, 0.8), band)
+        # upper duct band on the guard face
+        duct = [v.p(x1, y0, WALL_H - 8), v.p(x1, y1, WALL_H - 8), v.p(x1, y1, WALL_H - 34), v.p(x1, y0, WALL_H - 34)]
+        pygame.draw.polygon(self.screen, shade(wc, 1.18), duct)
+        pygame.draw.polygon(self.screen, shade(wc, 0.55), duct, 1)
+        # ribs
+        t = 0.5
+        while t < y1 - 0.2:
+            a0 = v.p(x1, t, WALL_H - 36)
+            a1 = v.p(x1, t, 34)
+            pygame.draw.line(self.screen, shade(wc, 1.35), a0, a1, 3)
+            t += 1.0
+        # top cap edge highlight
+        pygame.draw.line(self.screen, shade(wc, 1.45), v.p(x0, y1, WALL_H), v.p(x1, y1, WALL_H), 2)
+        pygame.draw.line(self.screen, shade(wc, 1.45), v.p(x1, y0, WALL_H), v.p(x1, y1, WALL_H), 2)
+
+    def draw_brig_crest(self, v):
+        """RSF crest on the guard face of the partition, projected like the Captain's Ready Room crest."""
+        tex, tiles, th = royal.crest_texture()
+        p = ship.BRIG_PART
+        centre = 3.1
+        left = royal.screen_left("W", centre, tiles)
+        tmp = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
+        royal.blit_wall(tmp, v, "W", left, royal.CREST_TOP, tex)
+        dx = p["x1"] * TILE_W / 2
+        dy = p["x1"] * TILE_H / 2
+        self.screen.blit(tmp, (dx, dy))
+
+    def occlude_brig_front(self, v, t):
+        """Redraw the bars and partition over anyone standing behind them. The prisoner is never redrawn over the bars."""
+        c = ship.BRIG_CELL
+        p = ship.BRIG_PART
+        fy = c["y1"]
+        rb = self.runaway
+        robot_here = rb is not None and rb.room == "brig"
+
+        def behind_bars(x, y):
+            return y < fy + 0.05 and x < p["x1"] + 0.1
+
+        def behind_part(x, y):
+            return x < p["x1"] and y < p["y1"] + 0.3
+
+        player_behind_bars = behind_bars(self.px, self.py)
+        robot_behind_bars = robot_here and behind_bars(rb.x, rb.y)
+        player_behind_part = behind_part(self.px, self.py)
+        robot_behind_part = robot_here and behind_part(rb.x, rb.y)
+        if player_behind_part or robot_behind_part:
+            self.draw_brig_partition(v)
+            self.draw_brig_crest(v)
+        if player_behind_bars or robot_behind_bars or player_behind_part or robot_behind_part:
+            self.draw_brig(v, t, front_only=True)
+        # anyone on the guard side is in front of the bars and the partition
+        if robot_here and not robot_behind_bars and not robot_behind_part:
+            if player_behind_bars or robot_behind_bars or player_behind_part or robot_behind_part:
+                self.draw_runaway(v, rb, t)
+        if not player_behind_bars and not player_behind_part:
+            if player_behind_bars or robot_behind_bars or player_behind_part or robot_behind_part:
+                self.draw_player(v)
+
+    def draw_brig(self, v, t, front_only=False):
+        """Holding cell set into the back corner of the Brig, barred front from wall to partition."""
+        import scenery
+        c = ship.BRIG_CELL
+        p = ship.BRIG_PART
+        x0, x1, fy = c["x0"], c["x1"], c["y1"]
+        d0, d1 = c["door0"], c["door1"]
+        HGT = 150
+        locked = self.brig_locked
+
+        def bar(x, y, height, w=5, col=(188, 196, 210)):
+            sx, sy = v.p(x, y)
+            pygame.draw.line(self.screen, (40, 44, 54), (sx + 2, sy), (sx + 2, sy - height), w + 2)
+            pygame.draw.line(self.screen, col, (sx, sy), (sx, sy - height), w)
+            pygame.draw.line(self.screen, (236, 240, 246), (sx - 1, sy - 2), (sx - 1, sy - height + 2), 1)
+
+        def beam(ax, bx, y, z, thick, col, dy=0.0):
+            p0 = v.p(ax, y + dy, z)
+            p1 = v.p(bx, y + dy, z)
+            pygame.draw.line(self.screen, col, p0, p1, thick)
+
+        def front():
+            # floor rail and header beam, anchored into the north-west wall and the partition
+            rail_y = fy
+            for z, thick, col in ((6, 12, (58, 62, 74)), (10, 6, (128, 136, 150))):
+                beam(x0, x1 + 0.1, rail_y, z, thick, col)
+            # bars
+            spans = [(x0 + 0.12, d0 - 0.06), (d1 + 0.06, x1 - 0.05)]
+            for a, b in spans:
+                n = max(2, int(round((b - a) / 0.30)))
+                for i in range(n + 1):
+                    bar(a + (b - a) * i / n, fy, HGT)
+            # header beam
+            beam(x0 - 0.02, x1 + 0.12, fy, HGT + 6, 16, (52, 56, 68))
+            beam(x0 - 0.02, x1 + 0.12, fy, HGT + 10, 6, (150, 158, 172))
+            beam(x0 - 0.02, x1 + 0.12, fy, HGT - 1, 3, (96, 102, 116))
+            # cell door frame
+            def door_frame():
+                for x in (d0, d1):
+                    sx, sy = v.p(x, fy)
+                    pygame.draw.line(self.screen, (44, 48, 58), (sx + 2, sy + 2), (sx + 2, sy - HGT - 12), 12)
+                    pygame.draw.line(self.screen, (170, 178, 192), (sx - 2, sy), (sx - 2, sy - HGT - 10), 4)
+                beam(d0 - 0.08, d1 + 0.08, fy, HGT + 8, 18, (60, 64, 76))
+                beam(d0 - 0.08, d1 + 0.08, fy, HGT + 13, 5, (176, 184, 198))
+
+
+            door_frame()
+
+            # the cell door is a force field only: a clear opening when unlocked,
+            # a smooth translucent energy sheet filling the frame when locked
+            if locked:
+                import numpy as np
+                l, r = v.p(d0, fy), v.p(d1, fy)
+                left, right = int(math.floor(l[0])), int(math.ceil(r[0]))
+                top = int(math.floor(l[1] - HGT))
+                bottom = int(math.ceil(r[1])) + 1
+                fw, fh = max(1, right - left), max(1, bottom - top)
+                field = pygame.Surface((fw, fh), pygame.SRCALPHA)
+                xs = np.arange(fw, dtype=np.float32)[:, None] + left
+                ys = np.arange(fh, dtype=np.float32)[None, :] + top
+                u = (xs - l[0]) / (r[0] - l[0])
+                h = (l[1] + (r[1] - l[1]) * u) - ys
+                inside = (u >= 0) & (u <= 1) & (h >= 0) & (h <= HGT)
+                pulse = 0.5 + 0.5 * math.sin(t * 3.0)
+                # soft glow that deepens towards the frame, with no lines or bars
+                edge_x = np.minimum(u, 1 - u) * (r[0] - l[0])
+                edge_y = np.minimum(h, HGT - h)
+                edge = np.clip(np.minimum(edge_x, edge_y), 0, None)
+                glow = np.exp(-edge / 14.0)
+                shimmer = 0.5 + 0.5 * np.sin(u * 3.1 + h / 55.0 - t * 1.7)
+                alpha = 92 + 10 * pulse + 12 * shimmer + 88 * glow
+                rgba = np.zeros((fw, fh, 4), dtype=np.uint8)
+                rgba[..., 0] = 255
+                rgba[..., 1] = np.clip(48 + 86 * glow + 12 * shimmer, 0, 255)
+                rgba[..., 2] = np.clip(58 + 80 * glow + 12 * shimmer, 0, 255)
+                rgba[..., 3] = np.where(inside, np.clip(alpha, 0, 255), 0)
+                pygame.surfarray.pixels3d(field)[:] = rgba[..., :3]
+                pygame.surfarray.pixels_alpha(field)[:] = rgba[..., 3]
+                self.screen.blit(field, (left, top))
+                door_frame()          # keep the frame cleanly in front of the field
+            else:
+                # open doorway: dark threshold only, no field
+                bl = v.p(d0 + 0.1, fy)
+                br = v.p(d1 - 0.1, fy)
+                pygame.draw.line(self.screen, (30, 32, 40), bl, br, 3)
+
+            # small force-field emitters set into the door posts
+            for x in (d0, d1):
+                for z in (35, 75, 115):
+                    ex, ey = v.p(x, fy, z)
+                    pygame.draw.rect(self.screen, (30, 33, 42), (int(ex) - 4, int(ey) - 6, 9, 12), border_radius=2)
+                    col = (255, 105, 90) if locked else (80, 205, 120)
+                    pygame.draw.rect(self.screen, col, (int(ex) - 1, int(ey) - 3, 3, 6), border_radius=1)
+
+            # lock lamps on the door posts
+            for x in (d0, d1):
+                sx, sy = v.p(x, fy, HGT + 22)
+                pulse = 0.5 + 0.5 * math.sin(t * 5 + x)
+                lamp = (255, int(50 + 60 * pulse), 40) if locked else (70, int(190 + 50 * pulse), 100)
+                pygame.draw.circle(self.screen, (28, 30, 36), (int(sx), int(sy)), 6)
+                pygame.draw.circle(self.screen, lamp, (int(sx), int(sy)), 4)
+            # CELL sign on the header beam
+            cx, cy = v.p((d0 + d1) / 2, fy, HGT + 8)
+            label = self.fonts["smallb"].render("CELL", True, (255, 232, 150))
+            rr = label.get_rect(center=(cx, cy))
+            plate = rr.inflate(16, 6)
+            pygame.draw.rect(self.screen, (22, 24, 32), plate, border_radius=3)
+            pygame.draw.rect(self.screen, (226, 186, 74), plate, 2, border_radius=3)
+            self.screen.blit(label, rr)
+
+        if front_only:
+            front()
+            return
+
+        # distinct cell floor
+        floor = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
+        quad = [v.p(x0, 0), v.p(p["x1"], 0), v.p(p["x1"], fy), v.p(x0, fy)]
+        pygame.draw.polygon(floor, (46, 44, 52, 255), quad)
+        # plate seams
+        step = 1.0
+        xx = x0 + step
+        while xx < x1:
+            pygame.draw.line(floor, (30, 28, 36, 255), v.p(xx, 0), v.p(xx, fy), 2)
+            pygame.draw.line(floor, (66, 62, 72, 255), v.p(xx + 0.03, 0), v.p(xx + 0.03, fy), 1)
+            xx += step
+        yy = step
+        while yy < fy:
+            pygame.draw.line(floor, (30, 28, 36, 255), v.p(0, yy), v.p(x1, yy), 2)
+            yy += step
+        pygame.draw.polygon(floor, (90, 84, 96, 255), [v.p(x0, 0), v.p(x1, 0), v.p(x1, fy), v.p(x0, fy)], 2)
+        self.screen.blit(floor, (0, 0))
+
+        # hazard stripes only at the cell door threshold, on the guard side
+        stripes = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
+        n = 8
+        for i in range(n):
+            a = d0 - 0.25 + (d1 - d0 + 0.5) * i / n
+            b = d0 - 0.25 + (d1 - d0 + 0.5) * (i + 1) / n
+            col = (236, 196, 36, 235) if i % 2 == 0 else (22, 22, 26, 235)
+            pts = [v.p(a, fy + 0.18), v.p(b, fy + 0.18), v.p(b, fy + 0.62), v.p(a, fy + 0.62)]
+            pygame.draw.polygon(stripes, col, pts)
+        self.screen.blit(stripes, (0, 0))
+
+        # caged light on the north-east wall inside the cell
+        lamp = self.brig_sprite("brig_light", 62)
+        lx, ly = v.p(1.7, 0.0, 122)
+        self.screen.blit(lamp, (lx - lamp.get_width() / 2, ly - lamp.get_height() / 2))
+
+        # bunk against the north-west wall
+        bx, by = ship.BRIG_BUNK
+        bunk = self.brig_sprite("brig_bunk", 118)
+        sx, sy = v.p(bx + 0.35, by + 0.9)
+        self.shadow(v, bx + 0.3, by, 60, 26, 90)
+        self.blit_bottom(bunk, sx, sy)
+        # sanitary unit against the north-east wall
+        ux, uy = ship.BRIG_SANITARY
+        unit = self.brig_sprite("brig_sanitary", 70)
+        sx, sy = v.p(ux, uy + 0.35)
+        self.shadow(v, ux, uy + 0.2, 34, 16, 90)
+        self.blit_bottom(unit, sx, sy)
+
+        self.draw_brig_partition(v)
+        self.draw_brig_crest(v)
+        front()
+
+    def draw_runaway(self, v, rb, t):
+        img = self.art.spr.get("runaway_robot")
+        if img is None:
+            return
+        sx, sy = v.p(rb.x, rb.y)
+        bob = abs(math.sin(rb.t * 7)) * 3
+        jitter = 0
+        if rb.glitch_t > 0:
+            jitter = 3 if int(rb.t * 40) % 2 == 0 else -3
+        self.shadow(v, rb.x, rb.y, 28, 12, 110)
+        if rb.facing < 0:
+            img = pygame.transform.flip(img, True, False)
+        if rb.glitch_t > 0 and int(rb.t * 30) % 3 == 0:
+            img = img.copy()
+            img.fill((255, 170, 170, 255), special_flags=pygame.BLEND_RGBA_MULT)
+        self.blit_bottom(img, sx + jitter, sy + 6, bob)
+        self.sparks(sx + 16 + jitter, sy - 48, rb.t * 1.7, 4)
+        if rb.bubble_t > 0 and rb.bubble:
+            f = self.fonts["smallb"]
+            txt = f.render(rb.bubble, True, (255, 236, 170))
+            r = txt.get_rect(center=(sx + jitter, sy - img.get_height() - 18))
+            bg = r.inflate(14, 8)
+            plate = pygame.Surface(bg.size, pygame.SRCALPHA)
+            pygame.draw.rect(plate, (12, 16, 32, 220), plate.get_rect(), border_radius=8)
+            pygame.draw.rect(plate, (255, 190, 90, 230), plate.get_rect(), 2, border_radius=8)
+            self.screen.blit(plate, bg)
+            self.screen.blit(txt, r)
+
     def draw_spark_hazard(self, v, x, y, t):
         sx, sy = v.p(x, y)
         pygame.draw.ellipse(self.screen, (40, 40, 48), (sx - 22, sy - 11, 44, 22))
         pygame.draw.ellipse(self.screen, (200, 160, 60), (sx - 22, sy - 11, 44, 22), 2)
-        if int(t * 9) % 3 != 0:
-            self.sparks(sx, sy - 4, t, 6)
+        # crackling arc: the burst jumps about and flares, with a short dark gap
+        phase = int(t * 14)
+        if phase % 5 != 0:
+            self.sparks(sx, sy - 4, t, 7)
+            rnd = random.Random(phase * 17 + int(x * 10) + int(y * 3))
+            pts = [(sx, sy - 6)]
+            for i in range(4):
+                pts.append((sx + rnd.uniform(-16, 16), sy - 10 - i * 7 + rnd.uniform(-3, 3)))
+            col = (255, 250, 190) if phase % 2 == 0 else (160, 220, 255)
+            pygame.draw.lines(self.screen, col, False, pts, 2)
+            if phase % 3 == 0:
+                glow = pygame.Surface((36, 24), pygame.SRCALPHA)
+                pygame.draw.ellipse(glow, (255, 220, 90, 90), glow.get_rect())
+                self.screen.blit(glow, (sx - 18, sy - 18), special_flags=pygame.BLEND_ADD)
 
     def draw_effect(self, v, fx):
         sx, sy = v.p(fx["x"], fx["y"])
@@ -2072,6 +2995,7 @@ class Game:
         self.text(f"SCORE {self.score}", "hud", (255, 220, 120), (x, 9), shadow=False)
         # second line: room name
         self.text(self.room.name, "room", (150, 220, 255), (W // 2, 50), "center", shadow=False)
+        self.draw_objective()
         temp = self.cryo_temp()
         rem = self.cryo_remaining()
         warm = min(1.0, self.cryo_warm / CRYO_SECONDS)
@@ -2328,6 +3252,24 @@ class Game:
             self.text(ln, "mid", (230, 235, 245), (W // 2, 340 + i * 40), "center")
 
     # ---- title
+    def title_crest_image(self, height=150):
+        img = self.__dict__.get("_title_crest")
+        if img is None and self.art.crest is not None:
+            src = self.art.crest
+            w = max(1, round(src.get_width() * height / src.get_height()))
+            img = pygame.transform.smoothscale(src, (w, height))
+            self._title_crest = img
+        return img
+
+    def draw_title_crests(self):
+        """Royal Space Force crest, scaled into the empty top corners beside the title."""
+        img = self.title_crest_image()
+        if img is None:
+            return
+        y = 18
+        for x in (28, W - 28 - img.get_width()):
+            self.screen.blit(img, (x, y))
+
     def draw_title(self):
         scr = self.screen
         scr.fill((2, 3, 10))
@@ -2340,6 +3282,7 @@ class Game:
         else:
             scr.fill((4, 6, 18))
         # title plate
+        self.draw_title_crests()
         self.text("HMS ST HERBERT", "title", (235, 245, 255), (W // 2, 70), "center")
         self.text("An Archie & Holly adventure aboard the sleeping starship", "mid", (190, 220, 255), (W // 2, 135), "center")
         # characters

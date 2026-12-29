@@ -59,7 +59,7 @@ def step(g, n=1, keys=NOKEYS, dt=1 / 60):
 
 # ---------------------------------------------------------------- navigation helpers
 def walkable(g, rid, x, y):
-    return not g.blocked(rid, x, y)
+    return not g.blocked(rid, x, y, ignore_robots=True)
 
 
 def bfs_path(g, rid, start, goals):
@@ -88,7 +88,7 @@ def bfs_path(g, rid, start, goals):
             if n in prev or not (0 <= n[0] < nx and 0 <= n[1] < ny):
                 continue
             x, y = pos(*n)
-            if g.blocked(rid, x, y):
+            if g.blocked(rid, x, y, ignore_robots=True):
                 continue
             prev[n] = cur
             q.append(n)
@@ -919,7 +919,7 @@ def main():
     # ---------------- deck plan
     probs = ship.validate()
     check(not probs, f"deck plan valid ({len(ship.ROOMS)} rooms)" + (f": {probs}" if probs else ""))
-    check(32 <= len(ship.ROOMS) <= 42, "room count between 32 and 42")
+    check(32 <= len(ship.ROOMS) <= 43, "room count between 32 and 43")
     links = sum(len(r.doors) for r in ship.ROOMS.values()) // 2
     bad = 0
     for rid, r in ship.ROOMS.items():
@@ -970,8 +970,8 @@ def main():
             g.draw_corner_map()
         except Exception as exc:  # noqa: BLE001
             render_errors.append(f"{rid}: {exc!r}")
-    check(len(ship.ROOMS) == 42 and not render_errors,
-          "all 42 rooms render cleanly with zero exceptions" + (f": {render_errors}" if render_errors else ""))
+    check(len(ship.ROOMS) == 43 and not render_errors,
+          "all 43 rooms render cleanly with zero exceptions" + (f": {render_errors}" if render_errors else ""))
 
     # doorway arrivals: unobstructed for the player and inside the alien keep-out zone
     unsafe = []
@@ -1630,6 +1630,8 @@ def hyperdrive_tests(screen):
         return
     _, x, y = drives[0]
     hx, hy = ship.FOOT["hyperdrive"]
+    cox, coy, chx, chy = ship.COLLIDE["hyperdrive"]
+    cx, cy = x + cox, y + coy
     _, v = g.room_background(rid)
 
     drawn = []
@@ -1693,15 +1695,15 @@ def hyperdrive_tests(screen):
           and y - 1.8 * k >= 0 and y + 1.8 * k <= room.h,
           f"hyperdrive floor pad is scaled and stays inside the room ({bounds.width} px wide)")
 
-    inside = [(x, y)]
+    inside = [(cx, cy)]
     for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        inside += [(x + dx * 1.2, y + dy * 1.2),
-                   (x + dx * (hx - 0.02), y + dy * (hy - 0.02))]
+        inside += [(cx + dx * 0.8, cy + dy * 0.8),
+                   (cx + dx * (chx - 0.02), cy + dy * (chy - 0.02))]
     sides = {
-        "E": (x + hx + G.PLAYER_R + 0.05, y),
-        "W": (x - hx - G.PLAYER_R - 0.05, y),
-        "S": (x, y + hy + G.PLAYER_R + 0.05),
-        "N": (x, y - hy - G.PLAYER_R - 0.05),
+        "E": (cx + chx + G.PLAYER_R + 0.05, cy),
+        "W": (cx - chx - G.PLAYER_R - 0.05, cy),
+        "S": (cx, cy + chy + G.PLAYER_R + 0.05),
+        "N": (cx, cy - chy - G.PLAYER_R - 0.05),
     }
     check(all(g.blocked(rid, px, py) for px, py in inside)
           and not any(g.blocked(rid, *p) for p in sides.values()),
@@ -1709,7 +1711,7 @@ def hyperdrive_tests(screen):
 
     overlaps = []
     solids = g.solids(rid)
-    drive_solid = (x, y, hx, hy)
+    drive_solid = (cx, cy, chx, chy)
     for i, a in enumerate(solids):
         if a == drive_solid:
             continue
@@ -2115,7 +2117,7 @@ def royal_tests(screen):
                         x, y = depth, along
                     else:
                         x, y = room.w - depth, along
-                    if g.blocked(rid, x, y):
+                    if g.blocked(rid, x, y, ignore_robots=True):
                         blocked.append((rid, side, round(x, 2), round(y, 2)))
     check(not blocked, "doorway lanes in the decorated rooms are still clear"
           + (f": {blocked}" if blocked else ""))
@@ -2242,6 +2244,130 @@ def royal_tests(screen):
         check(g.near_part() is not None, f"the part in {room.name} can still be picked up with the RSF crest")
 
 
+
+
+    # ---------------------------------------------------------------- Brig and runaway robot
+    check("brig" in ship.ROOMS and ship.ROOMS["brig"].name == "The Brig", "the Brig is on the deck plan")
+    check(ship.ROOMS["brig"].doors.get("N", (None,))[0] == "captains", "the Brig opens off the Captain's Ready Room")
+    check("brig" in ship.reachable(unlocked=False), "the Brig is reachable before the sealed bulkhead opens")
+    brig = ship.ROOMS["brig"]
+    cell = ship.BRIG_CELL
+    check(brig.w >= 9 and brig.h >= 8, f"the Brig is a larger room ({brig.w} x {brig.h})")
+    check(cell["x0"] <= 0.05 and cell["y0"] <= 0.05,
+          "the cell is set into the back corner, against both visible Brig walls")
+    part = ship.BRIG_PART
+    check(part["x0"] >= cell["x1"] - 0.01 and part["y0"] <= 0.05 and part["y1"] >= cell["y1"],
+          "a solid partition bulkhead forms the starboard side of the cell")
+    da, db = brig.door_span("N")
+    check(da >= part["x1"] + 0.3, "the Brig entrance is on the guard side of the partition")
+    ca, cb = ship.ROOMS["captains"].door_span("S")
+    rel_b = (da + db) / 2 / brig.w
+    rel_c = (ca + cb) / 2 / ship.ROOMS["captains"].w
+    check(abs(rel_b - rel_c) < 0.03, "the Captain's Ready Room door lines up with the moved Brig entrance")
+    area = (cell["x1"] - cell["x0"]) * (cell["y1"] - cell["y0"]) / (brig.w * brig.h)
+    check(0.33 <= area <= 0.60, f"the cell takes a substantial share of the Brig ({area:.0%})")
+    ax, ay = G.Game.arrival_point(brig, "N")
+    check(not ship.in_brig_cell(ax, ay) and ax > part["x1"], "the Brig doorway opens into the guard area, outside the cell")
+    check(not ship.in_brig_cell(*ship.BRIG_CONSOLE) and ship.BRIG_CONSOLE[0] > part["x1"],
+          "the security console is in the guard area")
+    gb = G.Game(screen, headless=True)
+    key(gb, pygame.K_RETURN)
+    gb.state = "play"
+    gb.aliens = {}
+    check(gb.runaway is not None, "the runaway robot is aboard")
+    check(not gb.brig_done, "the Brig objective starts incomplete")
+    # bolt pickup
+    room, bx, by = ship.BRIG_BOLT
+    gb.room_id = room
+    gb.px, gb.py = bx, by + 0.4
+    check(gb.near_bolt(), "the restraining bolt can be reached in the Robotics Maintenance Bay")
+    gb.action()
+    check(gb.bolt_taken, "picking up the restraining bolt")
+    # fit bolt
+    rb = gb.runaway
+    gb.room_id = rb.room
+    gb.px, gb.py = rb.x + 0.6, rb.y
+    if gb.blocked(gb.room_id, gb.px, gb.py):
+        gb.px, gb.py = rb.x, rb.y + 0.6
+    gb.action()
+    check(gb.bolt_fitted, "fitting the restraining bolt makes the runaway robot follow")
+    # put robot in the cell and lock it
+    gb.room_id = "brig"
+    rb.room = "brig"
+    c = ship.BRIG_CELL
+    rb.x = (c["x0"] + c["x1"]) / 2
+    rb.y = (c["y0"] + c["y1"]) / 2
+    gb.robot_held = True
+    gb.px, gb.py = ship.BRIG_CONSOLE[0] + 0.7, ship.BRIG_CONSOLE[1]
+    check(gb.near_brig_console(), "the Brig security console can be reached")
+    check(not gb.blocked("brig", gb.px, gb.py), "the security console approach is not blocked")
+    gb.action()
+    check(gb.brig_locked and gb.brig_done, "locking the cell console secures the runaway robot")
+    check(gb.score >= 250, f"securing the robot awards a score bonus (score {gb.score})")
+    before = (rb.room, rb.x, rb.y)
+    for _ in range(180):
+        step(gb)
+    check(rb.room == "brig" and ship.in_brig_cell(rb.x, rb.y), "the locked robot stays inside the Brig cell")
+    fy = c["y1"]
+    check(gb.blocked("brig", (c["door0"] + c["door1"]) / 2, fy), "the locked force-field blocks the cell doorway")
+    check(gb.blocked("brig", 1.2, fy) and gb.blocked("brig", c["x1"] - 0.6, fy),
+          "the locked bar front blocks the cell from the wall to the partition")
+    check(gb.blocked("brig", (part["x0"] + part["x1"]) / 2, 3.0), "the partition bulkhead is solid")
+    gb.brig_locked = False
+    check(not gb.blocked("brig", (c["door0"] + c["door1"]) / 2, fy), "the cell doorway is open before the force-field is locked")
+    # the cell doorway is drawn as a clear opening or a smooth translucent force field
+    saved_screen = gb.screen
+    rendered = {}
+    try:
+        dv = G.View(brig)
+        for locked in (False, True):
+            gb.screen = pygame.Surface(saved_screen.get_size())
+            gb.screen.fill((20, 60, 100))
+            gb.brig_locked = locked
+            gb.draw_brig(dv, 0.0, front_only=True)
+            rendered[locked] = gb.screen
+        door_pixels = {False: [], True: []}
+        lx, ly = dv.p(c["door0"], fy)
+        rx, ry = dv.p(c["door1"], fy)
+        for px in range(int(lx) + 12, int(rx) - 8):
+            base = ly + (ry - ly) * (px - lx) / (rx - lx)
+            for z in range(25, 128):
+                for locked in (False, True):
+                    door_pixels[locked].append(tuple(rendered[locked].get_at((px, int(base - z))))[:3])
+        check(all(px == (20, 60, 100) for px in door_pixels[False]),
+              "the unlocked cell doorway is a clear opening with no gate")
+        check(all(px != (20, 60, 100) and px != (255, 50, 50) and px[2] > 30 for px in door_pixels[True]),
+              "the locked cell doorway is filled with a translucent force field")
+        smooth = True
+        for px in range(int(lx) + 12, int(rx) - 8):
+            base = ly + (ry - ly) * (px - lx) / (rx - lx)
+            prev = None
+            for z in range(25, 128):
+                cur = tuple(rendered[True].get_at((px, int(base - z))))[:3]
+                if prev is not None and max(abs(a - b) for a, b in zip(cur, prev)) > 12:
+                    smooth = False
+                prev = cur
+        check(smooth, "the locked force field has no bar-like lines")
+        swung = []
+        # below the fixed front, where the old open gate used to reach the floor
+        for yy in (1.0, 1.2, 1.4):
+            sx, sy = dv.p(c["door0"] + 0.16, fy + yy, 12)
+            swung.append(tuple(rendered[False].get_at((int(sx), int(sy))))[:3])
+        check(all(px == (20, 60, 100) for px in swung), "no open gate stands in front of the unlocked cell doorway")
+        fixed = []
+        for xx in (c["x0"] + 0.12, c["door1"] + 0.06):
+            sx, sy = dv.p(xx, fy, 70)
+            fixed.extend(tuple(rendered[locked].get_at((int(sx), int(sy))))[:3] for locked in (False, True))
+        check(all(px != (20, 60, 100) for px in fixed), "the fixed bars on either side of the cell doorway remain")
+    finally:
+        gb.screen = saved_screen
+    gb.brig_locked = True
+    gb.room_id = "brig"
+    gb.draw()
+    gb.state = "map"
+    gb.visited.add("brig")
+    gb.draw()
+    gb.state = "play"
 
     print()
     print(f"{len(PASSES)} passed, {len(FAILS)} failed")

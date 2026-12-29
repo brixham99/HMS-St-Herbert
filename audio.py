@@ -159,8 +159,24 @@ def build():
     lead = seq(notes, 0.22, "square", 0.16)
     bass = np.concatenate([tone(f / 2, 0.88, "tri", 0.22) for f in [220, 196, 175, 165]])
     s["title_theme"] = mix(lead, bass)
-    return s
+        # runaway robot: garbled beep-babble, three short bursts
+    def babble(seed, notes):
+        rnd = np.random.default_rng(seed)
+        parts = []
+        for f in notes:
+            dur = float(rnd.uniform(0.05, 0.11))
+            kind = rnd.choice(["square", "saw", "tri"])
+            sweep = float(f * rnd.uniform(0.6, 1.6))
+            parts.append(tone(float(f), dur, kind, 0.32, sweep=sweep))
+            if rnd.random() < 0.5:
+                parts.append(np.zeros(int(RATE * rnd.uniform(0.015, 0.04))))
+        return np.concatenate(parts)
 
+    s["robot_babble_0"] = babble(11, [620, 880, 540, 1200, 760, 430])
+    s["robot_babble_1"] = babble(23, [980, 420, 760, 1400, 660])
+    s["robot_babble_2"] = babble(37, [500, 1500, 700, 900, 380, 1100, 640])
+
+    return s
 
 def write_all(force=False):
     os.makedirs(SOUND_DIR, exist_ok=True)
