@@ -425,7 +425,6 @@ def pieces(orient, locked, label, shade_k=1.0):
         "R": _warp(right.s, right.x0, orient, shade_k),
         "F": _warp(frame.s, fx0, orient, shade_k),
         "D": _warp(rec.s, rec.x0, orient, 1.0),
-        "flat": (left.s, right.s, frame.s),
     }
     _cache[key] = res
     return res
@@ -549,43 +548,71 @@ def tube(orient, shade_k=1.0):
     zpx = 0.5 * orient * ox - oy
     inside = (upx >= 0) & (upx <= TILE_W) & (zpx >= 0) & (zpx <= DOOR_H)
     shape = np.broadcast(ox, oy).shape
-    U = np.broadcast_to(upx / 56.0, shape).astype(np.float32)
-    Z = np.broadcast_to(zpx / 56.0, shape).astype(np.float32)
+    # Raymarch only the doorway interior pixels, dropping each pixel as soon as it hits a wall.
+    U_in = np.broadcast_to(upx / 56.0, shape)[inside].astype(np.float32)
+    Z_in = np.broadcast_to(zpx / 56.0, shape)[inside].astype(np.float32)
+    n_in = U_in.shape[0]
 
     L = TUBE_LEN
     amp = TUBE_AMP
+    cut_base = TUBE_CUT
+    inv_sqrt2 = np.float32(0.7071)
+    two_pi_ribs_over_L = np.float32(2.0 * math.pi * TUBE_RIBS / L)
 
-    def margins(s, uu, zz):
-        bump = amp * (0.5 - 0.5 * np.cos(2 * np.pi * TUBE_RIBS * s / L))
-        c = TUBE_CUT + bump * 0.5
-        return np.stack([
-            uu - bump,                                   # camera-facing side wall
-            (OW_T - bump) - uu,                          # far side wall
-            zz - bump,                                   # floor
-            (HT - bump) - zz,                            # ceiling
-            (uu + zz - c) * 0.7071,                      # lower camera-side chamfer
-            ((OW_T - uu) + zz - c) * 0.7071,             # lower far-side chamfer
-        ])
+    hit_s_in = np.full(n_in, L, np.float32)
+    found_in = np.zeros(n_in, bool)
+    active = np.arange(n_in, dtype=np.int32)
+    prev_m = None
+    prev_s = np.float32(0.0)
 
-    hit_s = np.full(shape, L, np.float32)
-    found = np.zeros(shape, bool)
-    prev_in = None
-    prev_s = 0.0
-    for s in np.linspace(0.0, L, TUBE_STEPS):
-        m = margins(s, U - s, Z - s).min(axis=0)
+    for i, s_val in enumerate(np.linspace(0.0, L, TUBE_STEPS)):
+        if active.size == 0:
+            break
+        s = np.float32(s_val)
+        bump = np.float32(amp * (0.5 - 0.5 * math.cos(two_pi_ribs_over_L * s_val)))
+        c = np.float32(cut_base + bump * 0.5)
+        uu = U_in[active] - s
+        zz = Z_in[active] - s
+        m = uu - bump
+        np.minimum(m, (OW_T - bump) - uu, out=m)
+        np.minimum(m, zz - bump, out=m)
+        np.minimum(m, (HT - bump) - zz, out=m)
+        np.minimum(m, (uu + zz - c) * inv_sqrt2, out=m)
+        np.minimum(m, ((OW_T - uu) + zz - c) * inv_sqrt2, out=m)
         cur_in = m >= 0
-        if prev_in is not None:
-            exited = prev_in & (~cur_in) & (~found)
+        if i == 0:
+            active = active[cur_in]
+            prev_m = m[cur_in]
+        else:
+            exited = ~cur_in
             if exited.any():
-                # linear interpolation between the two samples for a smooth hit
-                denom = np.where(exited, prev_m - m, 1.0)
-                frac = np.clip(np.where(exited, prev_m, 0.0) / np.where(np.abs(denom) < 1e-6, 1e-6, denom), 0, 1)
-                hit_s = np.where(exited, prev_s + (s - prev_s) * frac, hit_s)
-                found |= exited
-        prev_in, prev_m, prev_s = cur_in, m, s
+                pm = prev_m[exited]
+                mm = m[exited]
+                denom = pm - mm
+                denom = np.where(np.abs(denom) < 1e-6, 1e-6, denom)
+                frac = np.clip(pm / denom, 0.0, 1.0)
+                idx = active[exited]
+                hit_s_in[idx] = prev_s + (s - prev_s) * frac
+                found_in[idx] = True
+                active = active[cur_in]
+                prev_m = m[cur_in]
+            else:
+                prev_m = m
+        prev_s = s
 
-    s = hit_s
-    md = margins(s, U - s, Z - s)
+    s = hit_s_in
+    bump = amp * (0.5 - 0.5 * np.cos(two_pi_ribs_over_L * s))
+    c = cut_base + bump * 0.5
+    uu = U_in - s
+    zz = Z_in - s
+    md = np.stack([
+        uu - bump,
+        (OW_T - bump) - uu,
+        zz - bump,
+        (HT - bump) - zz,
+        (uu + zz - c) * 0.7071,
+        ((OW_T - uu) + zz - c) * 0.7071,
+    ])
     kind = np.argmin(md, axis=0)
     phase = 2 * np.pi * TUBE_RIBS * s / L
     crest = 0.5 - 0.5 * np.cos(phase)            # 1 on the crown of a rib, 0 in the groove
@@ -594,8 +621,6 @@ def tube(orient, shade_k=1.0):
     lum = (150 + 105 * crest ** 0.8) * fade
     # padded roundness: grooves sink into shadow, crowns catch the light
     lum = lum * (0.94 + 0.07 * slope)
-    zz = Z - s
-    uu = U - s
     side_k = 0.90 + 0.12 * np.clip(zz / HT, 0, 1)          # side wall brighter toward its top
     far_k = 0.80
     floor_k = 0.86 + 0.10 * np.clip(uu / OW_T, 0, 1)       # floor a touch darker, lit toward the far side
@@ -604,24 +629,22 @@ def tube(orient, shade_k=1.0):
     k = np.select([kind == 0, kind == 1, kind == 2, kind == 3, kind == 4, kind == 5],
                   [side_k, far_k, floor_k, ceil_k, cham_k, cham_k * 0.92])
     lum = lum * k
-    # soft shadow where the side wall meets the floor / chamfer
     ivory = np.array([1.0, 0.982, 0.945], np.float32)
-    col = lum[..., None] * ivory
-    far = ~found
-    # dark far end with a faint cool rim, so the tunnel reads as receding into shadow
+    col_in = lum[..., None] * ivory
+    far = ~found_in
     far_col = np.array([11, 14, 25], np.float32)
-    col = np.where(far[..., None], far_col, col)
-    # contact shadow just before the far end
+    col_in = np.where(far[..., None], far_col, col_in)
     edge = np.clip((s / L - 0.86) / 0.14, 0, 1) * (~far)
-    col *= (1 - 0.30 * edge)[..., None]
-    # shadow line where the tunnel meets the doorway reveal (nearest edge)
+    col_in *= (1 - 0.30 * edge)[..., None]
     rim = np.clip(1.0 - s / 0.06, 0, 1) * (~far)
-    col *= (1 - 0.35 * rim)[..., None]
-    col *= shade_k
-    col = np.clip(col, 0, 255)
+    col_in *= (1 - 0.35 * rim)[..., None]
+    col_in *= shade_k
+    col_in = np.clip(col_in, 0, 255).astype(np.uint8)
 
+    col = np.full((w, h, 3), (11, 14, 25), dtype=np.uint8)
+    col[inside] = col_in
     surf = pygame.Surface((w, h), pygame.SRCALPHA, 32)
-    pygame.surfarray.blit_array(surf, col.astype(np.uint8))
+    pygame.surfarray.blit_array(surf, col)
     pygame.surfarray.pixels_alpha(surf)[:] = np.where(inside, 255, 0).astype(np.uint8)
     surf = pygame.transform.smoothscale(surf, (maxx - minx, maxy - miny))
     _tube_cache[key] = (surf, (minx, miny))

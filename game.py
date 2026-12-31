@@ -6,11 +6,14 @@ Run:  python3 game.py
 """
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
 import os
 import random
 import sys
+import time
+import zlib
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
@@ -735,7 +738,9 @@ class Game:
         self._pad_ctx = None
         self.name_cursor = 0
         self.stars = [(self.rng.randrange(W), self.rng.randrange(H), self.rng.uniform(0.3, 1.0)) for _ in range(220)]
+        self._brig_crest_cache = {}
         self.reset()
+        self._init_prewarm()
 
     # ---------------------------------------------------------------- persistence
     def load_scores(self):
@@ -810,6 +815,109 @@ class Game:
         self.paused_from = "play"
         self.time_bonus = 0
         self.say("The crew are frozen and slowly thawing. Repair every system and reach the Bridge!", 5.0)
+
+    # ---------------------------------------------------------------- prewarm
+    def _init_prewarm(self):
+        """Build an incremental prewarm queue so doors and rooms are ready before first entry.
+
+        Order:
+        1. Essential: both ribbed door tunnel orientations + START_ROOM (background & doors).
+        2. BFS outward from START_ROOM across all rooms, splitting floor texture generation,
+           room background rendering, and each unique door piece into small steps so the
+           title screen stays responsive and the music never stutters.
+        """
+        tasks = []
+        seen_pieces = set()
+
+        # 1. Ribbed door tunnels (used on every back-wall N/W door open; only 2 keys total)
+        tasks.append(lambda: doors.tube(1, 1.0))
+        tasks.append(lambda: doors.tube(-1, 1.0))
+
+        # BFS order outward from START_ROOM
+        order = []
+        seen = {ship.START_ROOM}
+        q = deque([ship.START_ROOM])
+        while q:
+            rid = q.popleft()
+            order.append(rid)
+            for nxt, _ in ship.ROOMS[rid].doors.values():
+                if nxt not in seen:
+                    seen.add(nxt)
+                    q.append(nxt)
+        for rid in ship.ROOMS:
+            if rid not in seen:
+                seen.add(rid)
+                order.append(rid)
+
+        def add_room_tasks(rid):
+            rm = ship.ROOMS[rid]
+            style = floors.style_for(rm)
+            seed = zlib.crc32(str(rid).encode()) % 1000
+            tasks.append(lambda st=style, w=rm.w, h=rm.h, sd=seed: floors.deck_texture(st, w, h, seed=sd))
+            tasks.append(lambda r=rid: self.room_background(r))
+            lbl = self.door_label(rm)
+            v = View(rm)
+            for side in rm.doors:
+                orient = doors.orient_of(side)
+                shade_k = 1.0 if side in ("N", "S") else 0.86
+                locked = side in rm.locked
+                pkey = (orient, locked, lbl, shade_k)
+                if pkey not in seen_pieces:
+                    seen_pieces.add(pkey)
+                    tasks.append(lambda o=orient, lk=locked, lb=lbl, sk=shade_k: doors.pieces(o, lk, lb, sk))
+                if locked:
+                    # Also prewarm unlocked variant for rooms with a locked door
+                    pkey_u = (orient, False, lbl, shade_k)
+                    if pkey_u not in seen_pieces:
+                        seen_pieces.add(pkey_u)
+                        tasks.append(lambda o=orient, lb=lbl, sk=shade_k: doors.pieces(o, False, lb, sk))
+                tasks.append(lambda vv=v, rr=rm, sd=side: self.door_clip(vv, rr, sd))
+            if rid == "pod_bay_doors":
+                tasks.append(lambda: podbay._pod_sprite())
+            elif rid == "hyperspace":
+                tasks.append(lambda: self.hyperdrive_image())
+            elif rid == "brig":
+                tasks.append(lambda vv=v: self._brig_crest_surface(vv))
+
+        add_room_tasks(ship.START_ROOM)
+        self._prewarm_essential_count = len(tasks)
+        for rid in order[1:]:
+            add_room_tasks(rid)
+        self._prewarm_tasks = tasks
+        self._prewarm_idx = 0
+
+    def prewarm_progress(self):
+        return self._prewarm_idx, len(self._prewarm_tasks)
+
+    def prewarm_step(self, budget_ms=6.0):
+        """Run small prewarm tasks within a frame time budget. Returns True when complete."""
+        tasks = self._prewarm_tasks
+        n = len(tasks)
+        if self._prewarm_idx >= n:
+            return True
+        deadline = time.perf_counter() + budget_ms / 1000.0
+        while self._prewarm_idx < n:
+            tasks[self._prewarm_idx]()
+            self._prewarm_idx += 1
+            if time.perf_counter() >= deadline:
+                break
+        return self._prewarm_idx >= n
+
+    def prewarm_essential(self):
+        """Ensure door tunnels and the starting room are warm before gameplay begins."""
+        tasks = self._prewarm_tasks
+        limit = min(self._prewarm_essential_count, len(tasks))
+        while self._prewarm_idx < limit:
+            tasks[self._prewarm_idx]()
+            self._prewarm_idx += 1
+
+    def prewarm_all(self):
+        """Complete all remaining prewarm tasks synchronously."""
+        tasks = self._prewarm_tasks
+        n = len(tasks)
+        while self._prewarm_idx < n:
+            tasks[self._prewarm_idx]()
+            self._prewarm_idx += 1
 
     # ---------------------------------------------------------------- helpers
     def say(self, text, t=3.2):
@@ -1016,9 +1124,7 @@ class Game:
                     self.pick = 1 - self.pick
                     self.snd.play("select")
                 elif k in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_KP_ENTER):
-                    self.reset()
-                    self.state = "play"
-                    self.snd.ambience(True)
+                    self._start_game()
                 elif k == pygame.K_v:
                     self.direct = not self.direct
                 return
@@ -1222,7 +1328,11 @@ class Game:
                 self.robots.append(PatrolRobot(sid, self.room_id, x, y))
                 if sid == "robot_spine":
                     self.unlocked = True
-                    self.room_cache.clear()
+                    new_cache = {}
+                    for (crid, _), val in self.room_cache.items():
+                        if not ship.ROOMS[crid].locked:
+                            new_cache[(crid, True)] = val
+                    self.room_cache = new_cache
                     self.say("The Spine Robot beeps happily and unlocks the sealed aft bulkhead!", 4.0)
                     self.snd.play("unlock")
                 else:
@@ -1320,6 +1430,10 @@ class Game:
             self.victory_t += dt
             if self.victory_t > 7.0:
                 self.finish("won")
+            return
+        if self.state == "title":
+            if not self.headless:
+                self.prewarm_step(budget_ms=6.0)
             return
         if self.state != "play":
             return
@@ -1800,6 +1914,7 @@ class Game:
         self.state = "won" if self.end_reason == "won" else "lost"
 
     def _start_game(self):
+        self.prewarm_essential()
         self.reset()
         self.state = "play"
         self.snd.ambience(True)
@@ -1900,10 +2015,15 @@ class Game:
 
     # ---- room background
     def room_background(self, rid):
+        room = ship.ROOMS[rid]
         key = (rid, self.unlocked)
         if key in self.room_cache:
             return self.room_cache[key]
-        room = ship.ROOMS[rid]
+        if not room.locked:
+            alt = (rid, not self.unlocked)
+            if alt in self.room_cache:
+                self.room_cache[key] = self.room_cache.pop(alt)
+                return self.room_cache[key]
         st = ship.STYLES[room.style]
         surf = pygame.Surface((W, H), pygame.SRCALPHA)
         v = View(room)
@@ -2690,17 +2810,33 @@ class Game:
         pygame.draw.line(self.screen, shade(wc, 1.45), v.p(x0, y1, WALL_H), v.p(x1, y1, WALL_H), 2)
         pygame.draw.line(self.screen, shade(wc, 1.45), v.p(x1, y0, WALL_H), v.p(x1, y1, WALL_H), 2)
 
-    def draw_brig_crest(self, v):
-        """RSF crest on the guard face of the partition, projected like the Captain's Ready Room crest."""
+    def _brig_crest_surface(self, v):
         tex, tiles, th = royal.crest_texture()
+        key = (id(tex), round(v.ox, 2), round(v.oy, 2))
+        cached = self._brig_crest_cache.get(key)
+        if cached is not None:
+            return cached
         p = ship.BRIG_PART
         centre = 3.1
         left = royal.screen_left("W", centre, tiles)
-        tmp = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
+        tmp = pygame.Surface((W, H), pygame.SRCALPHA)
         royal.blit_wall(tmp, v, "W", left, royal.CREST_TOP, tex)
+        bbox = tmp.get_bounding_rect()
         dx = p["x1"] * TILE_W / 2
         dy = p["x1"] * TILE_H / 2
-        self.screen.blit(tmp, (dx, dy))
+        if bbox.width > 0 and bbox.height > 0:
+            crop = tmp.subsurface(bbox).copy()
+            val = (crop, (bbox.x + dx, bbox.y + dy))
+        else:
+            val = (None, (0, 0))
+        self._brig_crest_cache = {key: val}
+        return val
+
+    def draw_brig_crest(self, v):
+        """RSF crest on the guard face of the partition, projected like the Captain's Ready Room crest."""
+        surf, pos = self._brig_crest_surface(v)
+        if surf is not None:
+            self.screen.blit(surf, pos)
 
     def occlude_brig_front(self, v, t):
         """Redraw the bars and partition over anyone standing behind them. The prisoner is never redrawn over the bars."""

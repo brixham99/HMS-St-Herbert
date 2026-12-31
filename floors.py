@@ -435,6 +435,17 @@ PAINTERS = {
 
 _tex_cache = {}
 _room_cache = {}
+_TEX_CACHE_MAX = 4
+_ROOM_CACHE_MAX = 4
+
+
+def _cache_put(cache, key, val, limit):
+    if key in cache:
+        cache[key] = val
+        return
+    while len(cache) >= limit:
+        cache.pop(next(iter(cache)))
+    cache[key] = val
 
 
 def deck_texture(style, w, h, seed=0):
@@ -445,7 +456,7 @@ def deck_texture(style, w, h, seed=0):
         mean = img.reshape(-1, 3).mean(axis=0)
         img = mean + (img - mean) * 0.92
         img += _grain(img.shape[:2], seed + 3, 5.0)[..., None]
-        _tex_cache[key] = np.clip(img, 0, 255).astype(np.float32)
+        _cache_put(_tex_cache, key, np.clip(img, 0, 255).astype(np.float32), _TEX_CACHE_MAX)
     return _tex_cache[key]
 
 
@@ -475,14 +486,11 @@ def _bilinear(tex, x, y):
     return top
 
 
-def render_room_floor(surf, v, room, style=None, clip=None):
-    """SRCALPHA surface the size of surf with this room's floor projected isometrically.
-
-    clip(x, y) may be a vectorised deck-space mask (arrays -> bool array), e.g. the
-    Bridge bow polygon."""
+def _render_floor_cropped(size, v, room, style=None, clip=None):
+    """Cropped SRCALPHA surface + (bx0, by0) offset for a room's isometric floor."""
     style = style or style_for(room)
     rid = getattr(room, "id", None)
-    W, H = surf.get_size()
+    W, H = size
     key = (rid, style, room.w, room.h, round(v.ox, 2), round(v.oy, 2), W, H, clip is not None)
     if key in _room_cache:
         return _room_cache[key]
@@ -507,19 +515,36 @@ def render_room_floor(surf, v, room, style=None, clip=None):
     rgb = _sample(tex, x, y)
     alpha = inside.astype(np.float32)
     bh, bw = by1 - by0, bx1 - bx0
-    rgb = rgb.reshape(bh, SS, bw, SS, 3).mean(axis=(1, 3))
-    alpha = alpha.reshape(bh, SS, bw, SS).mean(axis=(1, 3))
-    full = np.zeros((H, W, 4), dtype=np.uint8)
-    full[by0:by1, bx0:bx1, :3] = rgb.astype(np.uint8)
-    full[by0:by1, bx0:bx1, 3] = (alpha * 255).astype(np.uint8)
-    rgba = full
-    out = pygame.image.frombuffer(np.ascontiguousarray(rgba).tobytes(), (W, H), "RGBA").convert_alpha()
-    _room_cache[key] = out
+    if SS == 2:
+        # Fast explicit 2x2 box filter (avoids slow strided multi-axis mean in numpy)
+        rgb = (rgb[0::2, 0::2] + rgb[0::2, 1::2] + rgb[1::2, 0::2] + rgb[1::2, 1::2]) * 0.25
+        alpha = (alpha[0::2, 0::2] + alpha[0::2, 1::2] + alpha[1::2, 0::2] + alpha[1::2, 1::2]) * 0.25
+    else:
+        rgb = rgb.reshape(bh, SS, bw, SS, 3).mean(axis=(1, 3))
+        alpha = alpha.reshape(bh, SS, bw, SS).mean(axis=(1, 3))
+    rgba = np.empty((bh, bw, 4), dtype=np.uint8)
+    rgba[..., :3] = rgb.astype(np.uint8)
+    rgba[..., 3] = (alpha * 255).astype(np.uint8)
+    sub = pygame.image.frombuffer(np.ascontiguousarray(rgba).tobytes(), (bw, bh), "RGBA").convert_alpha()
+    val = (sub, (bx0, by0))
+    _cache_put(_room_cache, key, val, _ROOM_CACHE_MAX)
+    return val
+
+
+def render_room_floor(surf, v, room, style=None, clip=None):
+    """SRCALPHA surface the size of surf with this room's floor projected isometrically.
+
+    clip(x, y) may be a vectorised deck-space mask (arrays -> bool array), e.g. the
+    Bridge bow polygon."""
+    sub, pos = _render_floor_cropped(surf.get_size(), v, room, style, clip)
+    out = pygame.Surface(surf.get_size(), pygame.SRCALPHA)
+    out.blit(sub, pos)
     return out
 
 
 def draw_floor(surf, v, room, style=None, clip=None):
-    surf.blit(render_room_floor(surf, v, room, style, clip), (0, 0))
+    sub, pos = _render_floor_cropped(surf.get_size(), v, room, style, clip)
+    surf.blit(sub, pos)
 
 
 def clear_cache():

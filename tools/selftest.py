@@ -2387,6 +2387,66 @@ def royal_tests(screen):
     gb.draw()
     gb.state = "play"
 
+    # --- prewarm & first-door transition performance + cache memory budget ---
+    import time as _time
+    doors_mod = G.doors
+    floors_mod = G.floors
+    doors_mod._cache.clear()
+    doors_mod._tube_cache.clear()
+    floors_mod.clear_cache()
+    gp = G.Game(pygame.Surface((G.W, G.H)), headless=True)
+    d0, tot = gp.prewarm_progress()
+    check(d0 == 0 and tot > len(ship.ROOMS),
+          f"prewarm queue starts ready with {tot} incremental tasks")
+    gp.prewarm_step(budget_ms=1.0)
+    d1, _ = gp.prewarm_progress()
+    check(0 < d1 < tot, f"prewarm_step advances incrementally ({d1}/{tot})")
+    gp.prewarm_all()
+    d2, _ = gp.prewarm_progress()
+    check(d2 == tot, f"prewarm_all completes all {tot} tasks")
+    check((1, 1.0) in doors_mod._tube_cache and (-1, 1.0) in doors_mod._tube_cache,
+          "both ribbed doorway tunnel orientations are prewarmed")
+    check(len(gp.room_cache) == len(ship.ROOMS),
+          f"all {len(ship.ROOMS)} room backgrounds are cached after prewarm")
+    check(all("flat" not in v for v in doors_mod._cache.values()),
+          "doors._cache does not retain unused flat surfaces")
+    check(len(floors_mod._room_cache) <= 4 and len(floors_mod._tex_cache) <= 4,
+          "floors caches stay bounded to avoid redundant memory use")
+    gp._start_game()
+    tour_rids = [ship.START_ROOM, "astrogation", "engineering", "pod_bay_doors", "brig", "bridge", "reactor", "hyperspace"]
+    worst_ms = 0.0
+    worst_rid = ""
+    for trid in tour_rids:
+        trm = ship.ROOMS[trid]
+        tside = next(iter(trm.doors)) if trm.doors else None
+        t0 = _time.perf_counter()
+        gp.pending = (trid, tside)
+        gp.arrive()
+        gp.update(1 / 60)
+        gp.draw()
+        for sd in trm.doors:
+            gp.doors_state[sd]["amount"] = 0.5
+        gp.draw()
+        dt_ms = (_time.perf_counter() - t0) * 1000.0
+        if dt_ms > worst_ms:
+            worst_ms = dt_ms
+            worst_rid = trid
+    check(worst_ms < 100.0,
+          f"prewarmed first-entry + door-open transitions stay fast (worst {worst_rid}: {worst_ms:.1f} ms < 100 ms)")
+    def _sbytes(s):
+        return s.get_width() * s.get_height() * s.get_bytesize()
+    cache_bytes = (
+        sum(_sbytes(s) for s, _ in gp.room_cache.values())
+        + sum(_sbytes(s) for s, _ in floors_mod._room_cache.values())
+        + sum(a.nbytes for a in floors_mod._tex_cache.values())
+        + sum(_sbytes(v[k][0]) for v in doors_mod._cache.values() for k in ("C", "L", "R", "F", "D"))
+        + sum(_sbytes(s) for s, _ in doors_mod._tube_cache.values())
+        + sum(_sbytes(m) for _, m in gp.__dict__.get("_door_clip_cache", {}).values())
+        + sum(_sbytes(s) for s, _ in gp._brig_crest_cache.values() if s is not None)
+    )
+    check(cache_bytes < 300_000_000,
+          f"total prewarmed cache memory stays under 300 MB ({cache_bytes / 1e6:.1f} MB)")
+
     print()
     print(f"{len(PASSES)} passed, {len(FAILS)} failed")
     return 1 if FAILS else 0
