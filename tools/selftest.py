@@ -12,6 +12,7 @@ the sealed bulkhead and the hyperspace jump), exercises every screen and saves t
 import json
 import math
 import os
+import random
 import sys
 from collections import deque
 
@@ -910,6 +911,279 @@ def bridge_tests(screen):
         g.draw()
         times.append(time.perf_counter() - t0)
     print(f"      Bridge frame draw: average {sum(times) / len(times) * 1000:.1f} ms, worst {max(times) * 1000:.1f} ms")
+
+def sounds_until_first_close(log):
+    out = []
+    for n in log:
+        if n in ("door_open", "door_close"):
+            out.append(n)
+            if n == "door_close":
+                break
+    return out
+
+
+def robot_door_tests(screen):
+    """The runaway robot waits for blast doors to open, drives through, and the doors close behind it."""
+    dt = 1.0 / 60.0
+    src, side = "crew_quarters", "W"
+
+    def setup(view, bolt=False):
+        g = G.Game(screen, headless=True)
+        g.state = "play"
+        log = []
+        g.snd.play = lambda name, vol=1.0, log=log: log.append(name)
+        rb = g.runaway
+        nxt, tside = ship.ROOMS[src].doors[side]
+        g.room_id = view
+        g.reset_doors()
+        rb.room = src
+        rb.x, rb.y = rb._door_point(src, side, inset=2.0)
+        g.bolt_fitted = bolt
+        if not bolt:
+            rb.route = [nxt]
+            rb.next_room = nxt
+            rb.exit_side = side
+            rb.target = rb._door_point(src, side)
+            rb.goal_kind = "door"
+            rb._plan_local(g, *rb.target)
+        room = ship.ROOMS[view]
+        g.px, g.py = room.w / 2 + 1.5, room.h - 1.2
+        return g, rb, log, nxt, tside
+
+    def run(g, rb, seconds, stop=None):
+        trace = []
+        for i in range(int(seconds / dt)):
+            g.update(dt)
+            trace.append(dict(t=(i + 1) * dt, room=rb.room, phase=rb.door_phase,
+                              x=rb.x, y=rb.y))
+            if stop and stop(rb):
+                break
+        return trace
+
+    # --- player in the room the robot leaves
+    g, rb, log, nxt, tside = setup(src)
+    trace = run(g, rb, 8.0, stop=lambda r: r.room == nxt and r.door_phase is None and False)
+    waits = []
+    for s in trace:                      # the first wait only (it may come back to a door later)
+        if s["phase"] == "wait":
+            waits.append(s)
+        elif waits:
+            break
+    check(len(waits) > 10 and all(s["room"] == src for s in waits),
+          f"the runaway robot stops and waits at a closed blast door ({len(waits)} frames waiting)")
+    first_wait = waits[0]["t"] if waits else 0.0
+    closed_while_waiting = [s for s in waits if s["t"] < first_wait + 0.2]
+    check(bool(closed_while_waiting) and g is not None, "robot reaches the doorway before it opens")
+    cross = next((s for s in trace if s["room"] == nxt), None)
+    check(cross is not None, "the runaway robot does drive through the doorway")
+    # door amount at the moment it began to pass: re-run recording amounts
+    g, rb, log, nxt, tside = setup(src)
+    amounts_at_pass = None
+    waited_closed = False
+    crossed_amount = None
+    done_t = None
+    t = 0.0
+    hist = []
+    for i in range(int(9.0 / dt)):
+        g.update(dt)
+        t += dt
+        amt = g.door_amount(side)
+        hist.append((t, rb.room, rb.door_phase, amt))
+        if rb.door_phase == "wait" and amt < 0.5:
+            waited_closed = True
+        if rb.door_phase == "pass" and amounts_at_pass is None:
+            amounts_at_pass = amt
+        if rb.room == nxt and crossed_amount is None:
+            crossed_amount = amt
+        if crossed_amount is not None and rb.door_phase is None and done_t is None:
+            done_t = t
+        if done_t is not None and t > done_t + 1.0:
+            break                        # before the robot wanders off to another door
+    check(waited_closed, "the runaway robot waits while the blast door is still closed")
+    check(amounts_at_pass is not None and amounts_at_pass >= G.ROBOT_DOOR_READY,
+          f"the blast door opens before the robot drives through it (open {amounts_at_pass if amounts_at_pass is not None else -1:.2f})")
+    check(crossed_amount is not None and crossed_amount > 0.9,
+          f"the door is open as the robot passes into the next room ({crossed_amount if crossed_amount is not None else -1:.2f})")
+    after = [h for h in hist if crossed_amount is not None and h[0] > (done_t or 0) - 1e-9]
+    closed_idx = next((k for k, h in enumerate(after) if h[3] == 0.0), None)
+    end_amt = 0.0 if closed_idx is not None else (after[-1][3] if after else 1.0)
+    check(end_amt == 0.0, f"the blast door closes behind the robot once it is clear ({end_amt:.2f})")
+    door_sounds = sounds_until_first_close(log)
+    check(door_sounds == ["door_open", "door_close"],
+          f"robot passage plays one open whoosh and one close whoosh ({door_sounds})")
+
+    # --- player in the room the robot enters
+    g, rb, log, nxt, tside = setup(nxt)
+    pass_amt = None
+    cross_amt = None
+    saw_wait = False
+    done_t = None
+    dest_closed = False
+    for i in range(int(9.0 / dt)):
+        g.update(dt)
+        amt = g.door_amount(tside)
+        if rb.door_phase == "wait":
+            saw_wait = True
+        if rb.door_phase == "pass" and pass_amt is None:
+            pass_amt = amt
+        if rb.room == nxt and cross_amt is None:
+            cross_amt = amt
+        tt = (i + 1) * dt
+        if cross_amt is not None and rb.door_phase is None and done_t is None:
+            done_t = tt
+        if done_t is not None and g.door_amount(tside) == 0.0:
+            dest_closed = True
+            break
+        if done_t is not None and tt > done_t + 1.5:
+            break
+    check(saw_wait and pass_amt is not None and pass_amt >= G.ROBOT_DOOR_READY,
+          f"in the destination room the door opens before the robot rolls in ({pass_amt if pass_amt is not None else -1:.2f})")
+    check(cross_amt is not None and cross_amt > 0.9, "destination doorway is open as the robot arrives")
+    check(dest_closed, "destination doorway closes behind the robot")
+    door_sounds = sounds_until_first_close(log)
+    check(door_sounds == ["door_open", "door_close"],
+          f"destination room hears one open and one close whoosh ({door_sounds})")
+
+    # --- off-screen: same timing, no sounds
+    class SteadyRobotRandom(random.Random):
+        # No random speed glitches, so both runs compare the doorway itself.
+        def random(self):
+            super().random()
+            return 0.99
+
+    def travel(view):
+        g, rb, log, nxt, tside = setup(view)
+        g.rng.seed(1234)
+        rb.rng = SteadyRobotRandom(1234)
+        t_wait = t_pass = t_cross = t_clear = None
+        key = g.doorway_key(src, side)
+        open_seen = 0.0
+        for i in range(int(10.0 / dt)):
+            g.update(dt)
+            t = (i + 1) * dt
+            if rb.door_phase == "wait" and t_wait is None:
+                t_wait = t
+            if rb.door_phase == "pass" and t_pass is None:
+                t_pass = t
+            if rb.room == nxt and t_cross is None:
+                t_cross = t
+            if t_cross is not None and rb.door_phase is None and t_clear is None:
+                t_clear = t
+            open_seen = max(open_seen, g.robot_doors.get(key, 0.0))
+            if t_clear is not None and t >= t_clear + 1.0:
+                break
+        sounds = [n for n in log if n in ("door_open", "door_close")]
+        wait = t_pass - t_wait if t_pass is not None and t_wait is not None else float("nan")
+        return t_wait, t_cross, t_clear, open_seen, sounds, wait
+
+    on_wait, on_cross, on_clear, _, on_snd, on_delay = travel(src)
+    off_wait, off_cross, off_clear, off_open, off_snd, off_delay = travel("galley")
+    check(off_wait is not None and off_cross is not None and off_cross - off_wait >= G.DOOR_SLIDE_T * G.ROBOT_DOOR_READY - 0.05,
+          f"off-screen the robot still waits for the door to slide open ({(off_cross - off_wait) if off_cross and off_wait else -1:.2f}s)")
+    check(off_open > 0.99, "off-screen doorway logically opens for the robot")
+    check(abs(off_delay - on_delay) <= 2 * dt + 1e-9,
+          f"off-screen door wait matches the visible one ({off_delay:.2f}s vs {on_delay:.2f}s)")
+    check(None not in (on_clear, off_clear, on_cross, off_cross) and abs((off_clear - off_cross) - (on_clear - on_cross)) <= 2 * dt + 1e-9,
+          f"off-screen passage time matches the visible one ({off_clear - off_cross:.2f}s vs {on_clear - on_cross:.2f}s)")
+    check(off_snd == [], f"no door sounds when the robot uses a door off-screen ({off_snd})")
+    g, rb, log, nxt, tside = setup("galley")
+    done_t = None
+    off_closed = False
+    key = g.doorway_key(src, side)
+    for i in range(int(10.0 / dt)):
+        g.update(dt)
+        tt = (i + 1) * dt
+        if rb.room == nxt and rb.door_phase is None and done_t is None:
+            done_t = tt
+        if done_t is not None and g.robot_doors.get(key, 0.0) == 0.0:
+            off_closed = True
+            break
+        if done_t is not None and tt > done_t + 1.5:
+            break
+    check(off_closed, "off-screen doorway logically closes behind the robot")
+
+    # --- entering a room keeps a door the robot is already using open
+    g, rb, log, nxt, tside = setup("galley")
+    run(g, rb, 8.0, stop=lambda r: r.door_phase == "pass" and r._depth(src, side) < 0.0)
+    before = g.robot_doorway_amount(src, side)
+    g.room_id = nxt
+    entry = next(sd for sd in ship.ROOMS[nxt].doors if sd != tside)
+    g.reset_doors(arrival=entry)
+    check(before >= G.ROBOT_DOOR_READY and abs(g.door_amount(tside) - before) < 1e-9,
+          "entering a room preserves another door already opened by the robot")
+
+    # --- entering the Galley from the west: stop short of the mess table
+    g, rb, log, _, _ = setup("galley")
+    rb.room = "port_tube"
+    rb.x, rb.y = rb._door_point("port_tube", "E")
+    rb.route = ["galley"]
+    rb._begin_door(g, "galley", "E")
+    g.room_id = "galley"
+    g.px, g.py = 7.0, 2.5
+    g.reset_doors()
+    inside_props = False
+    arrived = False
+    for _ in range(int(5.0 / dt)):
+        g.update(dt)
+        if rb.room == "galley" and rb.door_phase in ("clear", None):
+            arrived = True
+            if not rb._free(g, "galley", rb.x, rb.y):
+                inside_props = True
+            if rb.door_phase is None:
+                break
+    check(arrived and rb.door_phase is None and not inside_props,
+          "the runaway robot stops before the prop in front of the Galley's west door")
+
+    # --- player and robot share a door: stays open until both clear, no double whoosh
+    g, rb, log, nxt, tside = setup(src)
+    g.px, g.py = rb._door_point(src, side, inset=1.3)
+    # move player slightly aside so it does not stand in the robot's lane
+    g.px += 0.0
+    g.py += 1.1
+    for i in range(int(8.0 / dt)):
+        g.update(dt)
+    check(g.door_amount(side) > 0.99, "door shared by the player and the robot stays open while the player is beside it")
+    opens = log.count("door_open")
+    check(opens == 1, f"shared door plays the open whoosh only once ({opens})")
+    check(log.count("door_close") == 0, "shared door does not close while the player is still beside it")
+
+    # --- the player can squeeze past a robot that is driving through a doorway
+    g, rb, log, nxt, tside = setup(src)
+    rb.x, rb.y = rb._door_point(src, side)
+    rb._begin_door(g, nxt, side)
+    rb.door_phase = "pass"
+    g.px, g.py = rb.x + 0.64, rb.y
+    start_x = g.px
+    robot_pos = (rb.x, rb.y)
+    g.push_runaway(-0.1, 0.0, dt)
+    check(g.px < start_x and (rb.x, rb.y) == robot_pos,
+          "the player can squeeze past the robot in a doorway without pushing it back")
+
+    # --- sealed bulkhead
+    g = G.Game(screen, headless=True)
+    g.state = "play"
+    rb = g.runaway
+    rb.room = "engineering"
+    rb.x, rb.y = rb._door_point("engineering", "E")
+    rb._begin_door(g, "robotics", "E")
+    check(rb.door_phase is None and not g.unlocked, "the runaway robot cannot use the sealed Spine bulkhead")
+    seen = set()
+    for i in range(int(30.0 / dt)):
+        g.update(dt)
+        seen.add(rb.room)
+    check("robotics" not in seen or g.unlocked, "the runaway robot never passes the sealed bulkhead while it is locked")
+
+    # --- bolted robot follows the player through a door, waiting for it
+    g, rb, log, nxt, tside = setup(nxt, bolt=True)
+    phases = set()
+    for i in range(int(8.0 / dt)):
+        g.update(dt)
+        if rb.door_phase:
+            phases.add(rb.door_phase)
+    check("wait" in phases and rb.room == nxt,
+          f"a bolted runaway robot waits for the door and follows the player through ({sorted(phases)}, now in {rb.room})")
+    check(g.door_amount(tside) == 0.0, "the door closes behind the bolted robot once it has followed the player in")
+
 
 def main():
     pygame.init()
@@ -2446,6 +2720,8 @@ def royal_tests(screen):
     )
     check(cache_bytes < 300_000_000,
           f"total prewarmed cache memory stays under 300 MB ({cache_bytes / 1e6:.1f} MB)")
+
+    robot_door_tests(screen)
 
     print()
     print(f"{len(PASSES)} passed, {len(FAILS)} failed")

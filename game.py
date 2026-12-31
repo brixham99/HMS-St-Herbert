@@ -65,6 +65,10 @@ DOOR_CLOSE_R = 2.35         # ... and shuts again once they are this far away (h
 DOOR_SLIDE_T = 0.42         # seconds for a door to slide fully open or shut
 DOOR_ARRIVE_DELAY = 0.35    # arrival door stays open briefly before whooshing shut
 DOOR_RETURN = 0.22          # moving back towards the arrival door by this much reopens it
+ROBOT_DOOR_READY = 0.85     # the runaway robot drives through once the door is this far open
+ROBOT_DOOR_OUT = 0.45       # how far past the wall line the robot rolls into the doorway before switching rooms
+ROBOT_DOOR_IN = -0.35       # ... and where it appears, inside the doorway, in the room it enters
+ROBOT_DOOR_CLEAR = 1.35     # the robot is clear of a doorway once it is this far inside the room
 
 DIRS = ship.DIRS
 FACING_ORDER = ship.FACING_ORDER
@@ -317,6 +321,13 @@ class RunawayRobot:
         self.facing = 1
         self.visited = {room}
         self.speed = 1.15
+        self.door_phase = None   # None, "wait" (at a closed door), "pass" (driving through) or "clear" (rolling in)
+        self.door_from = None    # room the robot is leaving
+        self.door_side = None    # side of that room's doorway
+        self.door_to = None      # room the robot is entering
+        self.door_to_side = None
+        self.door_follow = False # crossing while bolted and following the player
+        self.door_wait_t = 0.0
 
     # -------------------------------------------------------------- routing
     def _choose_route(self, game):
@@ -474,6 +485,7 @@ class RunawayRobot:
     def update(self, dt, game):
         self.t += dt
         if getattr(game, "brig_locked", False) or getattr(game, "robot_held", False):
+            self.door_phase = None
             self._stay_in_cell(dt, game)
             return
         if getattr(game, "bolt_fitted", False):
@@ -495,9 +507,13 @@ class RunawayRobot:
 
         if self.target is None or (not self.path and self.goal_kind != "door"):
             self._set_goal(game)
+        if self.door_phase:
+            self._drive_door(dt, game)
+            return
         if not self.path:
             if self.goal_kind == "door" and self.target and math.hypot(self.target[0] - self.x, self.target[1] - self.y) < 0.7:
-                self._cross(game)
+                self._begin_door(game, self.next_room, self.exit_side)
+                return
             else:
                 self.target = None
             return
@@ -508,7 +524,7 @@ class RunawayRobot:
         if dist < 0.12:
             self.path.pop(0)
             if not self.path and self.goal_kind == "door":
-                self._cross(game)
+                self._begin_door(game, self.next_room, self.exit_side)
             elif not self.path:
                 self.target = None
             return
@@ -650,6 +666,9 @@ class RunawayRobot:
             self.target = None
             self.path = []
             return
+        if self.door_phase:
+            self._drive_door(dt, game)
+            return
         if self.room == game.room_id:
             d = math.hypot(game.px - self.x, game.py - self.y)
             if d > 0.95:
@@ -678,6 +697,9 @@ class RunawayRobot:
                     self.follow_detour = 0.0
             self._shove(game)
             return
+        if self.door_phase:
+            self._drive_door(dt, game)
+            return
         # head for the door that leads towards the player's room
         route = ship.path(self.room, game.room_id, unlocked=game.unlocked) or []
         if len(route) < 2:
@@ -691,7 +713,7 @@ class RunawayRobot:
             self.next_room = nxt
             self.exit_side = side
             self.route = route[1:]
-            self._cross(game)
+            self._begin_door(game, nxt, side, follow=True)
             return
         if (not self.path or self.goal_kind != "follow" or self.next_room != nxt
                 or self.target is None or math.hypot(self.target[0] - tx, self.target[1] - ty) > 0.2):
@@ -708,6 +730,143 @@ class RunawayRobot:
                 self._step_toward(game, wx, wy, dt, 1.55)
         else:
             self._step_toward(game, tx, ty, dt, 1.55)
+
+    # -------------------------------------------------------------- blast doors
+    @staticmethod
+    def _axis(rid, side):
+        """(axis, wall coordinate, outward sign) for the doorway on this side."""
+        room = ship.ROOMS[rid]
+        if side == "N":
+            return 1, 0.0, -1
+        if side == "S":
+            return 1, float(room.h), 1
+        if side == "W":
+            return 0, 0.0, -1
+        return 0, float(room.w), 1
+
+    def _depth(self, rid, side):
+        """Distance into the room from the wall line of the doorway (negative = out in the doorway)."""
+        axis, wall, out = self._axis(rid, side)
+        c = self.x if axis == 0 else self.y
+        return -(c - wall) * out
+
+    def _set_depth(self, rid, side, depth, lateral=None):
+        axis, wall, out = self._axis(rid, side)
+        c = wall - out * depth
+        room = ship.ROOMS[rid]
+        a, b = room.door_span(side)
+        lat = (a + b) / 2 if lateral is None else lateral
+        if axis == 0:
+            self.x, self.y = c, lat
+        else:
+            self.x, self.y = lat, c
+
+    def _lateral(self, rid, side):
+        axis, _, _ = self._axis(rid, side)
+        return self.y if axis == 0 else self.x
+
+    def _begin_door(self, game, nxt, side, follow=False):
+        """Reached a doorway: stop in front of it and ask for it to open."""
+        if nxt is None or side is None or side not in ship.ROOMS[self.room].doors:
+            self.route = []
+            self.target = None
+            return
+        if not game.door_open(ship.ROOMS[self.room], side):
+            # sealed bulkhead: the robot cannot pass a door the player cannot
+            self.route = []
+            self.target = None
+            self.path = []
+            return
+        self.door_phase = "wait"
+        self.door_from = self.room
+        self.door_side = side
+        self.door_to = ship.ROOMS[self.room].doors[side][0]
+        self.door_to_side = ship.ROOMS[self.room].doors[side][1]
+        self.door_follow = follow
+        self.door_wait_t = 0.0
+        self.next_room = self.door_to
+        self.exit_side = side
+        self.path = []
+
+    def _end_door(self):
+        self.door_phase = None
+        self.door_from = self.door_side = self.door_to = self.door_to_side = None
+
+    def _drive_door(self, dt, game):
+        """Wait for the blast door, drive through it and roll clear on the other side."""
+        phase = self.door_phase
+        if phase == "wait":
+            rid, side = self.door_from, self.door_side
+            if self.room != rid or not game.door_open(ship.ROOMS[rid], side):
+                self._end_door()
+                self.route = []
+                self.target = None
+                return
+            self.door_wait_t += dt
+            if game.robot_doorway_amount(rid, side) < ROBOT_DOOR_READY:
+                if self.door_wait_t > 6.0:      # never wait forever
+                    self._end_door()
+                    self.route = []
+                    self.target = None
+                return
+            self.door_phase = "pass"
+            phase = "pass"
+        sp = self.speed * (1.35 if self.glitch_t > 0 else 1.0)
+        if phase == "pass":
+            rid, side = self.door_from, self.door_side
+            depth = self._depth(rid, side)
+            lat = self._lateral(rid, side)
+            a, b = ship.ROOMS[rid].door_span(side)
+            lat += max(-sp * dt, min(sp * dt, (a + b) / 2 - lat))
+            depth -= sp * dt
+            if depth <= -ROBOT_DOOR_OUT:
+                # through the doorway: appear just inside it on the other side
+                self.room = self.door_to
+                self.visited.add(self.room)
+                if self.route and self.route[0] == self.room:
+                    self.route.pop(0)
+                self.next_room = None
+                self.exit_side = None
+                self.path = []
+                self.target = None
+                self._set_depth(self.room, self.door_to_side, ROBOT_DOOR_IN)
+                self.door_phase = "clear"
+                return
+            self._set_depth(rid, side, depth, lat)
+            axis, _, out = self._axis(rid, side)
+            if axis == 0:
+                self.facing = 1 if out > 0 else -1
+            return
+        if phase == "clear":
+            rid, side = self.door_to, self.door_to_side
+            if self.room != rid:
+                self._end_door()
+                return
+            depth = self._depth(rid, side) + sp * dt
+            ox, oy = self.x, self.y
+            self._set_depth(rid, side, depth)
+            if depth > 0.0 and not self._free(game, rid, self.x, self.y):
+                # A prop stands in front of this door (the Galley's west door):
+                # stop here if already inside and let normal pathfinding go round it.
+                self.x, self.y = ox, oy
+                d = self._depth(rid, side)
+                while d + 0.02 < depth:
+                    self._set_depth(rid, side, d + 0.02)
+                    if not self._free(game, rid, self.x, self.y):
+                        self._set_depth(rid, side, d)
+                        break
+                    d += 0.02
+                if d < ROBOT_DOOR_CLEAR:
+                    self._set_depth(rid, side, d if d >= 0 else 0.0)
+                depth = ROBOT_DOOR_CLEAR
+            if depth >= ROBOT_DOOR_CLEAR:
+                follow = self.door_follow
+                self._end_door()
+                # sometimes linger and potter about before moving on
+                if not follow and not getattr(game, "bolt_fitted", False) and self.rng.random() < 0.45:
+                    self._wander(game)
+            return
+
 
 class Game:
     def __init__(self, screen, headless=False):
@@ -791,12 +950,14 @@ class Game:
         self.entry_pos = None
         self.doors_state = {}
         self.door_room = None
+        self.robot_doors = {}
         self.reset_doors()
         self.aliens = {}
         for rid, lst in ship.ALIENS.items():
             self.aliens[rid] = [Alien(sp, x, y, self.rng) for sp, x, y in lst]
         self.robots = []
         self.runaway = self.spawn_runaway()
+        self.robot_doors = {}          # logical blast-door positions for the runaway robot, per doorway
         self.brig_locked = False
         self.bolt_taken = False
         self.bolt_fitted = False
@@ -961,6 +1122,12 @@ class Game:
             if side == arrival:
                 st.update(amount=1.0, latch=True, delay=DOOR_ARRIVE_DELAY,
                           latch_d=self.door_distance(self.room, side))
+            elif (getattr(self, "robot_doors", None) and not self.door_locked(self.room, side)
+                  and self.robot_holds_door(self.room_id, side)):
+                # Enter another room while the robot is using one of its doors:
+                # keep that door as far open as it already was.
+                amount = self.robot_doors.get(self.doorway_key(self.room_id, side), 0.0)
+                st.update(amount=amount, want=True, moving=1 if 0.0 < amount < 1.0 else 0)
             self.doors_state[side] = st
 
     def door_distance(self, room, side):
@@ -976,6 +1143,60 @@ class Game:
 
     def door_locked(self, room, side):
         return not self.door_open(room, side)
+
+    @staticmethod
+    def doorway_key(rid, side):
+        "One key per physical doorway, shared by the rooms on either side."
+        nxt, tside = ship.ROOMS[rid].doors[side]
+        return tuple(sorted(((rid, side), (nxt, tside))))
+
+    def robot_holds_door(self, rid, side):
+        "True while the runaway robot is waiting at, driving through or clearing this doorway."
+        rb = getattr(self, "runaway", None)
+        if rb is None or not rb.door_phase or side not in ship.ROOMS[rid].doors:
+            return False
+        if rb.door_phase == "wait" and not self.door_open(ship.ROOMS[rb.door_from], rb.door_side):
+            return False
+        key = self.doorway_key(rid, side)
+        return key == self.doorway_key(rb.door_from, rb.door_side)
+
+    def robot_doorway_amount(self, rid, side):
+        """How far open a doorway is: the visible door if the player is in either room,
+        otherwise the logical position kept for the off-screen robot."""
+        if self.door_room == self.room_id:
+            if rid == self.room_id and side in self.doors_state:
+                return self.doors_state[side]["amount"]
+            nxt, tside = ship.ROOMS[rid].doors[side]
+            if nxt == self.room_id and tside in self.doors_state:
+                return self.doors_state[tside]["amount"]
+        return self.robot_doors.get(self.doorway_key(rid, side), 0.0)
+
+    def update_robot_doors(self, dt):
+        """Keep logical door positions for every doorway, with the same slide timing.
+        Doorways beside the player follow the visible doors; the others open for the
+        robot and shut behind it silently."""
+        live = self.door_room == self.room_id
+        seen = set()
+        for rid, room in ship.ROOMS.items():
+            for side in room.doors:
+                key = self.doorway_key(rid, side)
+                if key in seen:
+                    continue
+                seen.add(key)
+                nxt, tside = room.doors[side]
+                if live and rid == self.room_id and side in self.doors_state:
+                    self.robot_doors[key] = self.doors_state[side]["amount"]
+                    continue
+                if live and nxt == self.room_id and tside in self.doors_state:
+                    self.robot_doors[key] = self.doors_state[tside]["amount"]
+                    continue
+                amt = self.robot_doors.get(key, 0.0)
+                want = self.door_open(room, side) and self.robot_holds_door(rid, side)
+                if want:
+                    amt = min(1.0, amt + dt / DOOR_SLIDE_T)
+                else:
+                    amt = max(0.0, amt - dt / DOOR_SLIDE_T)
+                self.robot_doors[key] = amt
 
     def update_doors(self, dt):
         if self.door_room != self.room_id or set(self.doors_state) != set(self.room.doors):
@@ -999,6 +1220,11 @@ class Game:
                         st["want"] = False
                 elif d < DOOR_OPEN_R:
                     st["want"] = True
+                if self.robot_holds_door(self.room_id, side):
+                    # the runaway robot is using this door: open it, or keep it open until
+                    # both the robot and the player are clear (no extra whoosh if already moving)
+                    st["want"] = True
+                    st["latch"] = False
             if st["delay"] > 0:
                 st["delay"] -= dt
                 target = st["amount"]
@@ -1482,6 +1708,7 @@ class Game:
             rb.update(dt, self)
         if getattr(self, "runaway", None) is not None:
             self.runaway.update(dt, self)
+        self.update_robot_doors(dt)
         self.chirp_t -= dt
         if self.aliens.get(self.room_id) and self.chirp_t <= 0 and getattr(self.snd, "rooms", None) is None:
             self.snd.play("chirp", 0.35)
@@ -1638,6 +1865,19 @@ class Game:
         """If the player walks into the runaway robot, it steps aside rather than sealing the way."""
         rb = self.runaway
         if rb is None or rb.room != self.room_id or self.brig_locked:
+            return
+        if rb.door_phase in ("pass", "clear"):
+            # The robot keeps to its doorway path; let the player squeeze past it
+            # rather than blocking a doorway for the whole crossing.
+            reach = rb.R + PLAYER_R + 0.12
+            if abs(self.px - rb.x) < reach and abs(self.py - rb.y) < reach:
+                for tx, ty in ((self.px + want_dx, self.py + want_dy),
+                               (self.px + want_dx, self.py),
+                               (self.px, self.py + want_dy)):
+                    if (tx, ty) != (self.px, self.py) and not self.blocked(
+                            self.room_id, tx, ty, ignore_robots=True):
+                        self.px, self.py = tx, ty
+                        break
             return
         n = math.hypot(want_dx, want_dy)
         if n < 1e-6:
