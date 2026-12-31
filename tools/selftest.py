@@ -2038,9 +2038,27 @@ def tubing_tests(screen):
 def royal_tests(screen):
     """Royal warrant touches: Union Jacks on the back walls and the portrait of HM King George VII."""
     import royal
+    import bridge
 
     rooms = [f[0] for f in royal.FLAGS]
-    check(3 <= len(royal.FLAGS) <= 5, f"a handful of Union Jacks are displayed ({len(royal.FLAGS)}: {', '.join(rooms)})")
+    check(len(royal.FLAGS) == 2 and set(rooms) == {"captains", "galley"},
+          f"two Union Jacks are displayed, in the Ready Room and the Galley ({len(royal.FLAGS)}: {', '.join(rooms)})")
+    check(not any(d["kind"] == "union_jack" for rid in ("bridge", "crew_quarters") for d in royal.decorations(rid)),
+          "the Union Jacks have been removed from the Bridge and the Crew Quarters")
+    bcrest = [d for d in royal.decorations("bridge") if d["kind"] == "rsf_crest"]
+    check(len(bcrest) == 1 and bcrest[0]["side"] == "W" and royal.BRIDGE_CREST[0] == "bridge",
+          "the RSF crest hangs on the Bridge port bulkhead in place of the Union Jack")
+    if bcrest:
+        _, btiles, bth = royal.crest_texture(royal.BRIDGE_CREST_H)
+        pic = pygame.image.load(royal.CREST_PATH)
+        ratio = (btiles * royal.PX_PER_TILE) / bth
+        check(abs(ratio - pic.get_width() / pic.get_height()) < 0.01,
+              f"the Bridge crest keeps the artwork's proportions ({ratio:.3f})")
+        # forward of the translucent near-side door, aft of the shoulder, below the ceiling
+        a_, b_ = bcrest[0]["span"]
+        check(a_ >= bridge.SHOULDER_Y + 0.05 and b_ <= 4.7 and 0 < bcrest[0]["z"][0] and bcrest[0]["z"][1] <= G.WALL_H,
+              f"the Bridge crest sits on the straight port bulkhead clear of the shoulder and the near door "
+              f"(span {a_:.2f}-{b_:.2f}, z {bcrest[0]['z'][0]:.0f}-{bcrest[0]['z'][1]:.0f})")
     check(len(set(rooms)) == len(rooms) and all(r in ship.ROOMS for r in rooms),
           "each Union Jack hangs in a different real room")
     check(all(f[1] in ("N", "W") for f in royal.FLAGS) and royal.PORTRAIT[1] in ("N", "W"),

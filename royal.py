@@ -1,7 +1,8 @@
 """Royal touches for HMS St Herbert, a ship built under royal warrant.
 
-Wall-mounted Union Jacks in a few rooms, a gilt-framed portrait of
-HM King George VII in the Captain's Ready Room and the Royal Space Force crest. Everything is painted once into a
+A pair of wall-mounted Union Jacks, a gilt-framed portrait of
+HM King George VII in the Captain's Ready Room and the Royal Space Force crest
+(Captain's Ready Room and the Bridge). Everything is painted once into a
 flat, front-on wall texture, cached, and projected onto the isometric back walls
 (the north-east wall, side "N", and the north-west wall, side "W") with pygame and
 numpy, the same way as the Pod Bay wall art. Nothing here is solid: the decorations
@@ -34,9 +35,7 @@ UJ_WHITE = (255, 255, 255)
 # clear of doorways and their frames.
 FLAG_TOP = 118            # z of the top of the brass rail
 FLAGS = [
-    ("bridge", "W", 4.95, 2.3, FLAG_TOP),          # straight port bulkhead aft of the shoulder
     ("captains", "W", 5.65, 2.1, FLAG_TOP),        # aft of the doorway to Astrogation
-    ("crew_quarters", "W", 5.0, 1.25, 140),  # west wall aft of the west doorway, hung high above the locker
     ("galley", "N", 1.35, 2.0, FLAG_TOP),          # port of the north doorway
 ]
 
@@ -49,6 +48,12 @@ PORTRAIT_TOP = 168
 CREST = ("captains", "N", 1.22)
 CREST_TOP = 181
 CREST_H = 170.0           # screen pixels, crown to scroll
+
+# A second RSF crest on the Bridge, on the straight port bulkhead where a Union Jack used to hang,
+# forward of the near-side door so the translucent door never covers it.
+BRIDGE_CREST = ("bridge", "W", 3.78)
+BRIDGE_CREST_TOP = 164
+BRIDGE_CREST_H = 134.0
 
 _cache = {}
 _fonts = {}
@@ -238,19 +243,24 @@ def portrait_texture():
     return _cache[key]
 
 
-def crest_texture():
+def crest_texture(height=None):
     """Royal Space Force crest (King's Crown, gold ring, space eagle). Returns (surface, tiles, height)."""
-    key = "crest"
+    th = CREST_H if height is None else float(height)
+    key = ("crest", th)
     if key in _cache:
         return _cache[key]
     pic = pygame.image.load(CREST_PATH).convert_alpha()
-    th = CREST_H
     tw = th * pic.get_width() / pic.get_height()
     s = pygame.transform.smoothscale(pic, (S_(tw), S_(th)))
     _cache[key] = (s, tw / PX_PER_TILE, th)
     return _cache[key]
 
 
+def crests(rid):
+    """RSF crests mounted by this module in a room: (side, centre, top, height)."""
+    return [(c[1], c[2], top, h) for c, top, h in ((CREST, CREST_TOP, CREST_H),
+                                                    (BRIDGE_CREST, BRIDGE_CREST_TOP, BRIDGE_CREST_H))
+            if c[0] == rid]
 def S_(v):
     return int(round(v * SS))
 
@@ -324,11 +334,10 @@ def decorations(rid):
         c = PORTRAIT[2]
         out.append(dict(kind="portrait", room=rid, side=PORTRAIT[1], centre=c, width=tiles,
                         span=(c - tiles / 2, c + tiles / 2), z=(PORTRAIT_TOP - th, PORTRAIT_TOP)))
-    if CREST[0] == rid:
-        _, tiles, th = crest_texture()
-        c = CREST[2]
-        out.append(dict(kind="rsf_crest", room=rid, side=CREST[1], centre=c, width=tiles,
-                        span=(c - tiles / 2, c + tiles / 2), z=(CREST_TOP - th, CREST_TOP)))
+    for side, c, top, h in crests(rid):
+        _, tiles, th = crest_texture(h)
+        out.append(dict(kind="rsf_crest", room=rid, side=side, centre=c, width=tiles,
+                        span=(c - tiles / 2, c + tiles / 2), z=(top - th, top)))
     return out
 
 
@@ -342,6 +351,6 @@ def draw_walls(surf, v, rid):
     if PORTRAIT[0] == rid:
         tex, tiles, th = portrait_texture()
         blit_wall(surf, v, PORTRAIT[1], screen_left(PORTRAIT[1], PORTRAIT[2], tiles), PORTRAIT_TOP, tex)
-    if CREST[0] == rid:
-        tex, tiles, th = crest_texture()
-        blit_wall(surf, v, CREST[1], screen_left(CREST[1], CREST[2], tiles), CREST_TOP, tex)
+    for side, c, top, h in crests(rid):
+        tex, tiles, th = crest_texture(h)
+        blit_wall(surf, v, side, screen_left(side, c, tiles), top, tex)
